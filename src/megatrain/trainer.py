@@ -118,6 +118,7 @@ class BaseTrainer:
                 pass
         self.policy = policy
         self._dp_group = None
+        self._expert_parallel_shards = None
         # Forward hooks receive the full TensorBatch so packed/varlen models can
         # use attention_mask, position_ids and cu_seqlens, not just input_ids.
         self.forward_fn = forward_fn or (lambda model, batch: model(batch.input_ids))
@@ -225,6 +226,7 @@ class BaseTrainer:
         sharded_heads = self._vocab_shard_names(policy)
         tp_strategies = ("tp", "tp-dp")
         cp_strategies = ("cp", "cp-dp")
+        ep_strategies = ("ep", "ep-dp")
         if sharded_heads and strategy in cp_strategies:
             raise ValueError(
                 "a vocabulary-sharded head cannot be combined with context "
@@ -241,6 +243,8 @@ class BaseTrainer:
             return self._build_tensor_parallel(policy, strategy, sharded_heads)
         if strategy in cp_strategies:
             return self._build_context_parallel(policy, strategy)
+        if strategy in ep_strategies:
+            return self._build_expert_parallel(policy, strategy)
         if strategy == "ddp":
             from tensorplay.nn.parallel import DistributedDataParallel
 
@@ -397,6 +401,69 @@ class BaseTrainer:
             sparse_grad_params=self._sparse_grad_parameters(policy),
         )
 
+    def _build_expert_parallel(self, policy, strategy):
+        """Shard the experts, then reduce the replication axis only.
+
+        Under pure ``ep`` every rank receives the same tokens and runs its own
+        expert block; the block's own collectives already produce the complete
+        output and the complete gradient for every replicated weight, so no
+        further reduction is applied. Along ``ep-dp`` the extra data axis holds
+        whole replicas, so expert shards are replicated there and DDP over that
+        axis reduces every parameter, exactly like ``tp-dp``.
+        """
+        import tensorplay.distributed as dist
+        from tensorplay.distributed.device_mesh import init_device_mesh
+        from tensorplay.nn.parallel import DistributedDataParallel
+
+        from .moe import prepare_expert_parallel
+
+        world = dist.get_world_size()
+        ep_size = int(self.config.parallel_ep_size)
+        if ep_size < 1:
+            raise ValueError("parallel_ep_size must be >= 1")
+        if world % ep_size:
+            raise ValueError(f"parallel_ep_size {ep_size} must divide the world size {world}")
+        dp_size = world // ep_size
+        if strategy == "ep" and dp_size != 1:
+            raise ValueError(
+                "parallel='ep' is pure expert parallelism and needs "
+                f"parallel_ep_size == world ({world}); use 'ep-dp' for a hybrid"
+            )
+        if strategy == "ep-dp" and dp_size == 1:
+            raise ValueError(
+                "parallel='ep-dp' needs a data-parallel axis, so "
+                "parallel_ep_size must be smaller than the world size"
+            )
+        if dp_size == 1:
+            mesh = init_device_mesh("cuda", (ep_size,), mesh_dim_names=("ep",))
+            ep_group = mesh.get_group()
+        else:
+            mesh = init_device_mesh("cuda", (dp_size, ep_size), mesh_dim_names=("dp", "ep"))
+            ep_group = mesh["ep"].get_group()
+        policy.ep_group = ep_group
+        policy.ep_size = ep_size
+        policy.ep_rank = dist.get_rank(ep_group)
+        policy.ep_dp_size = dp_size
+        sharded_experts = prepare_expert_parallel(policy, ep_group)
+        if dp_size == 1:
+            # Rank-local experts and the block's group collectives already make
+            # every other gradient complete, so nothing else needs a reduction.
+            self._dp_group = None
+            self._expert_parallel_shards = sharded_experts
+            return policy
+        # Experts are replicated along the data axis; the ordinary DDP
+        # reduction covers them, so no parameter is excluded here.
+        self._dp_group = mesh["dp"].get_group()
+        return DistributedDataParallel(
+            policy,
+            device_ids=[tp.cuda.current_device()],
+            process_group=self._dp_group,
+            bucket_cap_mb=self.config.ddp_bucket_mb,
+            gradient_as_bucket_view=self.config.ddp_gradient_as_bucket_view,
+            broadcast_buffers=self.config.ddp_broadcast_buffers,
+            sparse_grad_params=self._sparse_grad_parameters(policy),
+        )
+
     def _shard_optimizer(self, optimizer, params):
         """Wrap the optimizer in ZeRO-1 over the data-parallel group."""
         import tensorplay.distributed as dist
@@ -404,6 +471,12 @@ class BaseTrainer:
 
         if not dist.is_available() or not dist.is_initialized():
             raise RuntimeError("zero_optimizer requires an initialized process group")
+        if self._parallel_strategy() == "ep":
+            raise ValueError(
+                "zero_optimizer cannot shard optimizer state across an expert-parallel "
+                "group: those ranks hold different experts, so their parameter "
+                "replicas do not match; use 'ep-dp' to add a data axis"
+            )
         group = self._dp_group
         if dist.get_world_size(group) < 2:
             return optimizer

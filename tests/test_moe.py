@@ -2,10 +2,16 @@
 # SPDX-License-Identifier: Apache-2.0
 """Single-rank checks for the mixture-of-experts block and its shard contract."""
 
+import pytest
 import tensorplay as tp
 import tensorplay.nn.functional as F
 
-from megatrain.moe import ExpertMLP, MoE, expert_sharded_parameter_names
+from megatrain.moe import (
+    ExpertMLP,
+    MoE,
+    expert_sharded_parameter_names,
+    prepare_expert_parallel,
+)
 
 
 def test_one_rank_matches_dense_reference() -> None:
@@ -88,3 +94,23 @@ def test_expert_mlp_activation_dispatch() -> None:
 
     assert tp.allclose(gelu(x), F.gelu(relu.fc1(x)) @ relu.fc2.weight.t() + relu.fc2.bias)
     assert tp.allclose(relu(x), F.relu(relu.fc1(x)) @ relu.fc2.weight.t() + relu.fc2.bias)
+
+
+def test_shared_experts_are_always_on() -> None:
+    tp.manual_seed(17)
+    block = MoE(8, 3, top_k=2, ffn_hidden=16, shared_experts=1, device="cpu")
+    x = tp.randn(4, 5, 8)
+    block(x).sum().backward()
+
+    reference = MoE(8, 3, top_k=2, ffn_hidden=16, shared_experts=1, device="cpu")
+    reference.load_state_dict(block.state_dict())
+    reference.shared[0](x.reshape(-1, 8)).sum().backward()
+
+    for name, parameter in block.shared[0].named_parameters():
+        expected = dict(reference.shared[0].named_parameters())[name].grad
+        assert tp.allclose(parameter.grad, expected, atol=1e-6), name
+
+
+def test_prepare_expert_parallel_needs_a_mixture_block() -> None:
+    with pytest.raises(ValueError, match="MoE"):
+        prepare_expert_parallel(tp.nn.Linear(4, 4), None)
