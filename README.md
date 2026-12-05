@@ -297,6 +297,29 @@ python bench/scaling_suite.py --gpus 2 --modes none ddp zero tp tp-sp cp vocab
 - **序列并行（`--tp-sequence`）** 在本几何下是 26.405 ms / 309.4k tok/s、峰值 2,201 MiB：残差与 LayerNorm 的激活按序列切分，但每层多出的 all-gather / reduce-scatter 在这台无 P2P 的主机上超过显存收益（同几何纯 TP 峰值 2,221 MiB，差异可忽略）。它的价值在长序列与更大模型，而不是这台机器的短序列吞吐。
 - **上下文并行（`--parallel cp`）** 在本几何下是 30.301 ms / 270.4k tok/s、峰值 2,471 MiB。它把残差与 MLP 的激活降到一半，但注意力要走带显式因果掩码的路径，并每层 all-gather 一次 K/V；在没有 P2P 的主机上这部分通信比省下的显存更贵。它的定位是单卡放不下的长序列，而不是短序列吞吐。
 
+### CIFAR-10 ResNet-18（对 InfiniTrain / torch）
+
+`bench/cifar_resnet.py` 用同一份 `cifar10_train.bin`、同一个 CIFAR ResNet-18（3×3 stem、无 maxpool）、同一种配置（bs=128、FP32、3×32×32、SGD momentum 0.9 / wd 5e-4）测训练步。`--mode compute` 预载固定 batch，隔离数据管线；`--mode data` 走真实的 pad-4 随机裁剪 + 水平翻转，并用生产者线程把主机增强藏在设备步之后。
+
+```bash
+python bench/cifar_resnet.py --data cifar10_train.bin \
+  --mode compute --cudnn-benchmark --steps 40 --warmup 10
+```
+
+RTX 5090 单卡，同机交错重复 3 轮、取 step 中位数（共享主机有不可见租户）：
+
+| 框架 | 模式 | step ms | img/s | 峰值 MiB |
+|---|---|---:|---:|---:|
+| **TensorPlay** | compute + cuDNN autotune | **9.10** | **14,052** | **960** |
+| InfiniTrain | compute | 9.41 | 13,592 | — |
+| torch | synthetic | 9.64 | 13,246 | 2,362 |
+| TensorPlay | data + 增强 | 9.84–10.01 | 12,716–13,011 | 962 |
+| InfiniTrain | 20 epoch 端到端（其日志） | 9.98 | 11,719 最终 / 12,848 最佳 epoch | 11,701 |
+
+- compute 对 compute：TensorPlay 比 InfiniTrain **快 3.4%**、比 torch **快 5.9%**，峰值显存约为 torch 的 41%。
+- 端到端（含数据增强）TensorPlay 12.7k–13.0k img/s，高于 InfiniTrain 20 epoch 的最终 11.7k，接近其最佳 epoch 12.85k。
+- `--cudnn-benchmark` 在本几何下约值 2–3%；`--channels-last` 反而更慢（`AdaptiveAvgPool2d`/flatten 的布局转换吃掉了卷积收益），默认不开。
+
 ## 参与开发
 
 | 设施 | 位置 |
@@ -318,4 +341,4 @@ python bench/scaling_suite.py --gpus 2 --modes none ddp zero tp tp-sp cp vocab
 
 ## 验证状态
 
-CPU 单元测试覆盖数值正确性、累积一致性、裁剪、scheduler、打包、checksum、恢复与 checkpoint artifacts（99 个，GPU 项在无卡时自动跳过）；新增的单秩 TP 测试要求分片模型与稠密参考的前向、loss 和全部梯度一致。GPU 侧做了 **RTX 3090 单卡、同模型/同 dtype/同 token 预算** 的 head-to-head（含已安装的 Megatron-Core + Transformer Engine），以及 RTX 5090 ×2 的 1→2 扩展测量；TP 的数学正确性另有 2 Rank 分片对拍（`bench/tp_numerics.py`），CP 的数学正确性有 2 Rank 全参数对拍（`bench/cp_numerics.py`）。多卡长时间收敛、专家并行、设备插件与端到端 RL 吞吐尚未验证；上下文并行已有 2 Rank 前向/梯度对拍（`bench/cp_numerics.py`）与双卡基准，不应据此宣称整体性能。融合 CE 的数值与显存结论有独立测试（`tests/test_fused_ce.py`）和 TP 侧 CUDA 测试（`test/nn/test_nn_functional.py`）。
+CPU 单元测试覆盖数值正确性、累积一致性、裁剪、scheduler、打包、checksum、恢复与 checkpoint artifacts（99 个，GPU 项在无卡时自动跳过）；新增的单秩 TP 测试要求分片模型与稠密参考的前向、loss 和全部梯度一致。GPU 侧做了 **RTX 3090 单卡、同模型/同 dtype/同 token 预算** 的 head-to-head（含已安装的 Megatron-Core + Transformer Engine），以及 RTX 5090 ×2 的 1→2 扩展测量；TP 的数学正确性另有 2 Rank 分片对拍（`bench/tp_numerics.py`），CP 的数学正确性有 2 Rank 全参数对拍（`bench/cp_numerics.py`）。多卡长时间收敛、专家并行、设备插件与端到端 RL 吞吐尚未验证；上下文并行已有 2 Rank 前向/梯度对拍（`bench/cp_numerics.py`）与双卡基准；CIFAR-10 ResNet-18 训练步有 RTX 5090 同机对拍（`bench/cifar_resnet.py`），compute 步比 InfiniTrain 快 3.4%、比 torch 快 5.9%，但长训练收敛精度尚未验证，不应据此宣称整体性能。融合 CE 的数值与显存结论有独立测试（`tests/test_fused_ce.py`）和 TP 侧 CUDA 测试（`test/nn/test_nn_functional.py`）。
