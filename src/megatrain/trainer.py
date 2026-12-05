@@ -224,6 +224,13 @@ class BaseTrainer:
             raise RuntimeError(f"parallel={strategy!r} requires an initialized process group")
         sharded_heads = self._vocab_shard_names(policy)
         tp_strategies = ("tp", "tp-dp")
+        cp_strategies = ("cp", "cp-dp")
+        if sharded_heads and strategy in cp_strategies:
+            raise ValueError(
+                "a vocabulary-sharded head cannot be combined with context "
+                "parallelism: the head would shard the vocabulary again over "
+                "ranks that already hold different sequence blocks"
+            )
         if sharded_heads and strategy not in ("ddp",) + tp_strategies:
             raise ValueError(
                 "a vocabulary-sharded head already splits the output projection "
@@ -232,6 +239,8 @@ class BaseTrainer:
             )
         if strategy in tp_strategies:
             return self._build_tensor_parallel(policy, strategy, sharded_heads)
+        if strategy in cp_strategies:
+            return self._build_context_parallel(policy, strategy)
         if strategy == "ddp":
             from tensorplay.nn.parallel import DistributedDataParallel
 
@@ -330,6 +339,58 @@ class BaseTrainer:
             policy,
             device_ids=[tp.cuda.current_device()],
             process_group=self._dp_group,
+            bucket_cap_mb=self.config.ddp_bucket_mb,
+            gradient_as_bucket_view=self.config.ddp_gradient_as_bucket_view,
+            broadcast_buffers=self.config.ddp_broadcast_buffers,
+            sparse_grad_params=self._sparse_grad_parameters(policy),
+        )
+
+    def _build_context_parallel(self, policy, strategy):
+        """Assign the sequence-block group, then reduce over the whole world.
+
+        The token blocks are disjoint across a context-parallel group, and the
+        examples are disjoint across the data-parallel axis, so the combined
+        gradient reduction is a plain DDP over the world: each rank's loss is a
+        mean over its own block and the average across ranks is the global
+        mean. Parameters stay replicated on both axes.
+        """
+        import tensorplay.distributed as dist
+        from tensorplay.distributed.device_mesh import init_device_mesh
+        from tensorplay.nn.parallel import DistributedDataParallel
+
+        world = dist.get_world_size()
+        cp_size = int(self.config.parallel_cp_size)
+        if cp_size < 1:
+            raise ValueError("parallel_cp_size must be >= 1")
+        if world % cp_size:
+            raise ValueError(f"parallel_cp_size {cp_size} must divide the world size {world}")
+        dp_size = world // cp_size
+        if strategy == "cp" and dp_size != 1:
+            raise ValueError(
+                "parallel='cp' is pure context parallelism and needs "
+                f"parallel_cp_size == world ({world}); use 'cp-dp' for a hybrid"
+            )
+        if strategy == "cp-dp" and dp_size == 1:
+            raise ValueError(
+                "parallel='cp-dp' needs a data-parallel axis, so "
+                "parallel_cp_size must be smaller than the world size"
+            )
+        if dp_size == 1:
+            mesh = init_device_mesh("cuda", (cp_size,), mesh_dim_names=("cp",))
+            cp_group = mesh.get_group()
+        else:
+            mesh = init_device_mesh("cuda", (dp_size, cp_size), mesh_dim_names=("dp", "cp"))
+            cp_group = mesh["cp"].get_group()
+        policy.cp_group = cp_group
+        policy.cp_size = cp_size
+        policy.cp_rank = dist.get_rank(cp_group)
+        policy.cp_dp_size = dp_size
+        # Both axes contribute disjoint tokens, so the optimizer replicas are
+        # identical and the reduction spans the whole world.
+        self._dp_group = None
+        return DistributedDataParallel(
+            policy,
+            device_ids=[tp.cuda.current_device()],
             bucket_cap_mb=self.config.ddp_bucket_mb,
             gradient_as_bucket_view=self.config.ddp_gradient_as_bucket_view,
             broadcast_buffers=self.config.ddp_broadcast_buffers,
