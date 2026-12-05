@@ -19,6 +19,7 @@ from .losses import (
     sft_loss_with_head,
     token_logprobs,
 )
+from .pipeline import PipelineRunner
 from .stateless_adam import StatelessAdam
 from .trainer import BaseTrainer
 
@@ -26,6 +27,7 @@ __all__ = [
     "BaseTrainer",
     "KL_ESTIMATORS",
     "LOSS_TYPES",
+    "PipelineRunner",
     "StatelessAdam",
     "TensorBatch",
     "TrainBatch",
