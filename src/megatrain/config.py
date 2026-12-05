@@ -70,6 +70,14 @@ class TrainerConfig:
                     ranks form the data-parallel axis.
     ``tp-dp``       tensor parallelism on the ``tp`` mesh axis plus DDP on the
                     ``dp`` axis (3-D style hybrid: TP x DP).
+    ``cp``          context parallelism over ``parallel_cp_size`` ranks: each
+                    rank owns one contiguous block of the sequence, the
+                    residual stream and MLP run on that block, and attention
+                    gathers the group's key/value blocks. The model uses
+                    :func:`tensorplay.nn.parallel.context_parallel_attention`
+                    and receives ``cp_group`` from the trainer.
+    ``cp-dp``       context parallelism on the innermost axis plus DDP over the
+                    examples (CP x DP).
 
     A vocabulary-sharded output projection is a *model layout*: the trainer
     detects it under ``ddp`` and keeps its weight out of the reduction, because
@@ -95,6 +103,18 @@ class TrainerConfig:
     features), ``("qkv", num_heads)`` (head-aligned fused projection) and
     ``vocab`` (shard an embedding table). When unset the trainer looks for a
     ``tp_plan`` attribute (or method) on the policy.
+    """
+
+    parallel_cp_size: int = 1
+    """Context-parallel group size for ``parallel`` in ``cp`` / ``cp-dp``.
+
+    Must divide the world size. ``parallel_cp_size=world`` is pure context
+    parallelism; a smaller value leaves a data-parallel axis of
+    ``world / parallel_cp_size`` examples. The trainer assigns ``cp_group``,
+    ``cp_size`` and ``cp_rank`` on the policy, and the model must own the
+    sequence block split: each rank runs on ``sequence / cp_size`` tokens and
+    passes the global position ids (block offset included) to its positional
+    embedding.
     """
 
     parallel_tp_sequence: bool = False
