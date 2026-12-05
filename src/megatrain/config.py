@@ -97,6 +97,17 @@ class TrainerConfig:
     ``tp_plan`` attribute (or method) on the policy.
     """
 
+    parallel_tp_sequence: bool = False
+    """Sequence-shard the TP residual stream (tensor + sequence parallelism).
+
+    Column-parallel projections all-gather the sequence before computing,
+    row-parallel projections sum and reduce-scatter their partial outputs, and
+    the token/position embeddings keep only this rank's positions. Norms and
+    residuals then run on the shard. The model must call
+    :func:`tensorplay.nn.parallel.gather_sequence` before a replicated output
+    head or loss, with ``reduce_grad=False`` when that consumer is replicated.
+    """
+
     zero_optimizer: bool = False
     """Shard optimizer state across the data-parallel group (ZeRO-1).
 

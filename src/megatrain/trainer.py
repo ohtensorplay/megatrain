@@ -312,7 +312,12 @@ class BaseTrainer:
             mesh = init_device_mesh("cuda", (dp_size, tp_size), mesh_dim_names=("dp", "tp"))
             tp_group = mesh["tp"].get_group()
             dp_group = mesh["dp"]
-        apply_tensor_parallel(policy, tp_group, plan)
+        apply_tensor_parallel(
+            policy,
+            tp_group,
+            plan,
+            sequence_parallel=self.config.parallel_tp_sequence,
+        )
         if dp_size == 1:
             return policy
         # Every TP shard has the same shape on the ranks of one TP column, and
