@@ -151,15 +151,21 @@ def sft_loss(
         targets = tp.cat([batch.input_ids[:, 1:], ignore], dim=1)
         target_mask = tp.cat([batch.loss_mask[:, 1:], mask_pad], dim=1)
         targets = targets.masked_fill(target_mask == 0, -100)
-        ce = F.cross_entropy(
+        tokens = target_mask.ne(0).sum()
+        # ``mean`` reduction divides by the kept-token count and is undefined
+        # when every token is masked out (0/0 -> NaN). Sum and clamp the
+        # denominator explicitly, which keeps the same average for any
+        # non-empty mask and makes the empty mask an exact zero.
+        ce_sum = F.cross_entropy(
             logits.reshape(batch_size * seq_len, vocab),
             targets.reshape(-1),
-            reduction="mean",
+            reduction="sum",
             ignore_index=-100,
         )
+        ce = ce_sum / tokens.to(ce_sum.dtype).clamp(min=1.0)
         diag = {
             "ce": ce.detach(),
-            "tokens": target_mask.ne(0).sum().detach(),
+            "tokens": tokens.detach(),
         }
         return ce, diag
 
