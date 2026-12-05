@@ -53,6 +53,8 @@ class TrainerConfig:
     """Multi-GPU strategy owned by the trainer.
 
     ``none``        single process, no process group.
+    ``independent`` the process group exists but no tensor is reduced; useful
+                    for isolating host contention from collective cost.
     ``ddp``         replicated parameters, bucketed gradient all-reduce.
     ``fsdp``        ``fully_shard`` over the whole policy.
     ``fsdp-blocks`` ``fully_shard`` per transformer block plus the root, so
@@ -62,6 +64,11 @@ class TrainerConfig:
                     over ``world_size / parallel_replicate_size`` ranks and
                     replicated over the rest. Best of both when a group fits
                     in one node.
+
+    A vocabulary-sharded output projection is a *model layout*: the trainer
+    detects it under ``ddp`` and keeps its weight out of the reduction, because
+    each rank holds different vocabulary rows. Combining it with the sharding
+    strategies would shard the head twice and is rejected.
     """
     parallel_replicate_size: int = 1
     """Mesh axes for ``hsdp``: the replicate axis size; the shard axis takes
