@@ -42,6 +42,9 @@ class TensorBatch:
         self.loss_mask = tp.tensor(batch.loss_mask, dtype=tp.float32, device=device)
         self.cu_seqlens = tp.tensor(batch.cu_seqlens, dtype=tp.long, device=device)
         self.max_len = batch.max_len
+        # Host-side flag so the loss can pick the ignore_index reduction
+        # without a device sync. The documented mask contract is binary.
+        self.binary_mask = all(m == 0 or m == 1 for row in batch.loss_mask for m in row)
 
 
 def token_logprobs(logits, input_ids):
@@ -62,6 +65,23 @@ def masked_mean(x, mask, denom=None):
     keep = mask.to(x.dtype)
     denominator = keep.sum().clamp(min=1.0) if denom is None else denom
     return (x * keep).sum() / denominator
+
+
+def _binary_mask(batch) -> bool:
+    """Whether every target mask entry is exactly 0 or 1.
+
+    The fast CE path expresses the mask through ``ignore_index``, which can
+    only drop targets; fractional or soft masks must use the weighted path.
+    ``TensorBatch`` records the answer on the host when it is built, so this
+    normally costs nothing and never forces a device sync.
+    """
+    flag = getattr(batch, "binary_mask", None)
+    if flag is not None:
+        return flag
+    mask = batch.loss_mask
+    if mask.numel() == 0:
+        return True
+    return bool(mask.eq(0).logical_or(mask.eq(1)).all().item())
 
 
 def sft_loss(
@@ -92,18 +112,61 @@ def sft_loss(
     """
     if teacher_logprobs is None and distill_coef:
         raise ValueError("distill_coef > 0 requires teacher_logprobs")
-    shift_logits = logits[:, :-1, :]
-    shift_ids = batch.input_ids[:, 1:]
-    shift_mask = batch.loss_mask[:, 1:]
-    vocab = shift_logits.shape[-1]
-    flat_logits = shift_logits.reshape(-1, vocab)
-    flat_ids = shift_ids.reshape(-1)
     if ce_chunk_tokens is not None and ce_chunk_tokens < 1:
         raise ValueError("ce_chunk_tokens must be >= 1 when set")
     if ce_impl not in ("native", "native_ignore", "logsumexp"):
         raise ValueError("ce_impl must be 'native', 'native_ignore' or 'logsumexp'")
     if ce_impl == "logsumexp" and label_smoothing:
         raise ValueError("ce_impl='logsumexp' requires label_smoothing == 0")
+
+    vocab = logits.shape[-1]
+
+    # Fast path for the dominant pretraining/SFT case: binary loss mask, no
+    # label smoothing, no distillation. The shift-by-one is applied to the
+    # small target/mask vectors instead of to the logits, so the
+    # ``[tokens, vocab]`` tensor is consumed through its existing contiguous
+    # 2-D view (no copy), and ``ignore_index`` folds the mask into the native
+    # reduction instead of producing a per-token loss tensor that another
+    # kernel multiplies and sums.
+    if (
+        ce_impl != "logsumexp"
+        and ce_chunk_tokens is None
+        and teacher_logprobs is None
+        and label_smoothing == 0.0
+        and _binary_mask(batch)
+    ):
+        batch_size, seq_len = batch.input_ids.shape
+        ignore = tp.full(
+            (batch_size, 1),
+            -100,
+            dtype=batch.input_ids.dtype,
+            device=batch.input_ids.device,
+        )
+        mask_pad = tp.zeros(
+            (batch_size, 1),
+            dtype=batch.loss_mask.dtype,
+            device=batch.loss_mask.device,
+        )
+        targets = tp.cat([batch.input_ids[:, 1:], ignore], dim=1)
+        target_mask = tp.cat([batch.loss_mask[:, 1:], mask_pad], dim=1)
+        targets = targets.masked_fill(target_mask == 0, -100)
+        ce = F.cross_entropy(
+            logits.reshape(batch_size * seq_len, vocab),
+            targets.reshape(-1),
+            reduction="mean",
+            ignore_index=-100,
+        )
+        diag = {
+            "ce": ce.detach(),
+            "tokens": target_mask.ne(0).sum().detach(),
+        }
+        return ce, diag
+
+    shift_logits = logits[:, :-1, :]
+    shift_ids = batch.input_ids[:, 1:]
+    shift_mask = batch.loss_mask[:, 1:]
+    flat_logits = shift_logits.reshape(-1, vocab)
+    flat_ids = shift_ids.reshape(-1)
 
     def _native(rows, targets, mask_rows):
         return F.cross_entropy(rows, targets, reduction="none", label_smoothing=label_smoothing)
