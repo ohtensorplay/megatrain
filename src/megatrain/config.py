@@ -48,7 +48,41 @@ class TrainerConfig:
     # measured slower + 3.7 GiB heavier than dynamic=False on fixed-shape GPT
     # (84.5k vs 74.9k tok/s). Turn it on only for 真正的 varlen/packed batches.
     compile_dynamic: bool = False
+
+    parallel: str = "none"
+    """Multi-GPU strategy owned by the trainer.
+
+    ``none``        single process, no process group.
+    ``ddp``         replicated parameters, bucketed gradient all-reduce.
+    ``fsdp``        ``fully_shard`` over the whole policy.
+    ``fsdp-blocks`` ``fully_shard`` per transformer block plus the root, so
+                    all-gather / reduce-scatter can overlap the forward and
+                    backward of neighbouring blocks.
+    ``hsdp``        ``fsdp`` with a replicated mesh axis: shards are split
+                    over ``world_size / parallel_replicate_size`` ranks and
+                    replicated over the rest. Best of both when a group fits
+                    in one node.
+    """
+    parallel_replicate_size: int = 1
+    """Mesh axes for ``hsdp``: the replicate axis size; the shard axis takes
+    the remaining ranks. ``1`` degenerates to plain ``fsdp``."""
+
+    ddp_bucket_mb: float = 25.0
+    ddp_gradient_as_bucket_view: bool = False
+    ddp_broadcast_buffers: bool = True
+    """DDP bucket cap, gradient/bucket aliasing and buffer broadcast."""
+
+    sparse_grad_embeddings: bool = False
+    """Reduce large ``nn.Embedding`` gradients row-wise under DDP.
+
+    A token-embedding gradient is dense in shape but sparse in content: one
+    step touches at most ``tokens`` of its ``vocab`` rows. The reducer sends
+    the touched rows of every rank (padded to the step maximum) instead of the
+    whole table, which is exact because untouched rows are zero everywhere.
+    """
+
     fsdp: bool = False
+    """Deprecated alias for ``parallel="fsdp"``."""
     seed: int | None = None
     """When set, seed Python/TensorPlay/numpy RNGs in __init__."""
 

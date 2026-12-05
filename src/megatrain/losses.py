@@ -28,6 +28,7 @@ __all__ = [
     "TensorBatch",
     "masked_mean",
     "sft_loss",
+    "sft_loss_vocab_parallel",
     "sft_loss_with_head",
     "token_logprobs",
 ]
@@ -288,3 +289,48 @@ def sft_loss_with_head(
     denom = keep.sum().clamp(min=1.0)
     ce = token_ce.sum() / denom
     return ce, {"ce": ce.detach(), "tokens": keep.sum().detach(), "vocab": vocab}
+
+
+def sft_loss_vocab_parallel(
+    hidden,
+    batch: TensorBatch,
+    head,
+    *,
+    teacher_logprobs=None,
+    distill_coef: float = 0.0,
+):
+    """Next-token CE for a vocabulary-sharded output projection.
+
+    Same shift, mask and per-rank normalization as :func:`sft_loss`, but the
+    projection is owned by ``head`` (a
+    :class:`~tensorplay.nn.parallel.VocabParallelHead`) and never produces the
+    full ``[tokens, vocab]`` logits on any rank. The shard exchanges the hidden
+    states and the per-token normalizers, so its weight gradient is complete
+    over the global batch and does not need a gradient all-reduce.
+
+    Args:
+        hidden: ``[B, L, hidden]`` trunk states.
+        batch: the batch whose ``input_ids`` / ``loss_mask`` define targets.
+        head: the sharded head; passed as a keyword from the trainer's
+            ``loss_kwargs``.
+
+    Note:
+        Distillation needs full logits, so it is rejected here rather than
+        silently materializing them.
+    """
+    if teacher_logprobs is not None and distill_coef:
+        raise NotImplementedError("distillation needs full logits; use an unsharded head")
+    ids = batch.input_ids[:, 1:].reshape(-1)
+    mask = batch.loss_mask[:, 1:].reshape(-1)
+    # -100 is outside the vocabulary, so it can only come from this masking.
+    targets = ids.masked_fill(mask == 0, -100)
+    rows = hidden[:, :-1, :].reshape(-1, hidden.shape[-1])
+    token_ce = head.loss(rows, targets)
+    keep = mask.to(token_ce.dtype)
+    denom = keep.sum().clamp(min=1.0)
+    ce = token_ce.sum() / denom
+    return ce, {
+        "ce": ce.detach(),
+        "tokens": keep.sum().detach(),
+        "local_vocab": head.local_vocab,
+    }
