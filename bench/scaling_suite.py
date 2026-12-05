@@ -34,6 +34,8 @@ def mode_args(mode: str) -> list[str]:
     """Translate a suite mode into scale.py flags."""
     if mode == "zero":
         return ["--parallel", "ddp", "--zero"]
+    if mode == "tp-sp":
+        return ["--parallel", "tp", "--tp-sequence"]
     return ["--parallel", mode]
 
 
@@ -110,6 +112,7 @@ def main() -> None:
             "fsdp",
             "fsdp-blocks",
             "tp",
+            "tp-sp",
             "vocab-dense",
             "vocab",
         ],
