@@ -78,6 +78,14 @@ class TrainerConfig:
                     and receives ``cp_group`` from the trainer.
     ``cp-dp``       context parallelism on the innermost axis plus DDP over the
                     examples (CP x DP).
+    ``ep``          expert parallelism over ``parallel_ep_size`` ranks: each
+                    rank owns a disjoint block of the MoE experts and runs it
+                    on the same tokens, so the block output and routed
+                    gradients are combined with group collectives. Pure EP needs
+                    ``parallel_ep_size == world``.
+    ``ep-dp``       expert parallelism on the innermost axis plus DDP over the
+                    examples (EP x DP); expert shards are replicated along the
+                    data axis and reduced like every other weight.
 
     A vocabulary-sharded output projection is a *model layout*: the trainer
     detects it under ``ddp`` and keeps its weight out of the reduction, because
@@ -126,6 +134,26 @@ class TrainerConfig:
     residuals then run on the shard. The model must call
     :func:`tensorplay.nn.parallel.gather_sequence` before a replicated output
     head or loss, with ``reduce_grad=False`` when that consumer is replicated.
+    """
+
+    parallel_ep_size: int = 1
+    """Expert-parallel group size for ``parallel`` in ``ep`` / ``ep-dp``.
+
+    Must divide the world size, and the policy must contain at least one
+    :class:`megatrain.MoE` block whose ``num_experts`` divides this size. The
+    trainer assigns ``ep_group``, ``ep_size`` and ``ep_rank`` on the policy and
+    keeps only this rank's experts, so the expert weights never carry the whole
+    table on one device.
+
+    ``ep`` is pure expert parallelism: every rank sees the same tokens, each
+    rank runs its own experts, and the block's own collectives make the output
+    and the routed gradients complete, so no data-parallel reduction is needed.
+    ``ep-dp`` puts an additional data axis outside the expert axis: expert
+    shards are replicated along it, so ordinary DDP over that axis reduces
+    every parameter.
+
+    ``zero_optimizer`` is rejected with pure ``ep``: the optimizer state cannot
+    be sharded across ranks that hold different experts.
     """
 
     zero_optimizer: bool = False

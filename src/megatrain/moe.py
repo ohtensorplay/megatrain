@@ -36,7 +36,12 @@ from tensorplay.nn.modules.container import ModuleList
 from tensorplay.nn.modules.linear import Linear
 from tensorplay.nn.modules.module import Module
 
-__all__ = ["ExpertMLP", "MoE", "expert_sharded_parameter_names"]
+__all__ = [
+    "ExpertMLP",
+    "MoE",
+    "expert_sharded_parameter_names",
+    "prepare_expert_parallel",
+]
 
 
 def _dist():
@@ -47,17 +52,21 @@ def _dist():
 
 
 def _group_size(group=None) -> int:
-    dist = _dist()
-    if group is None and (not dist.is_available() or not dist.is_initialized()):
+    """``None`` means a single replica: the block is dense, not expert parallel.
+
+    A group is always passed explicitly (the trainer builds the expert mesh), so
+    ``None`` must not silently resolve to the default process group: a model
+    constructed inside a distributed run would otherwise shard itself.
+    """
+    if group is None:
         return 1
-    return dist.get_world_size(group) if group is not None else dist.get_world_size()
+    return _dist().get_world_size(group)
 
 
 def _group_rank(group=None) -> int:
-    dist = _dist()
-    if group is None and (not dist.is_available() or not dist.is_initialized()):
+    if group is None:
         return 0
-    return dist.get_rank(group) if group is not None else dist.get_rank()
+    return _dist().get_rank(group)
 
 
 class _AllReduceSum(Function):
@@ -111,7 +120,12 @@ class _ExpertGateLinear(Function):
 
 
 class ExpertMLP(Module):
-    """One expert: a two-layer feed-forward block."""
+    """One expert: a two-layer feed-forward block.
+
+    With ``gated=True`` the first layer splits into an activation branch and a
+    linear gate branch, ``fc2(silu(gate(x)) * fc1(x))``; this is the gated width
+    that recent sparse mixtures use, with three matrices per expert.
+    """
 
     def __init__(
         self,
@@ -119,6 +133,7 @@ class ExpertMLP(Module):
         ffn_hidden: int,
         *,
         activation: str = "gelu",
+        gated: bool = False,
         bias: bool = True,
         device=None,
         dtype=None,
@@ -126,11 +141,19 @@ class ExpertMLP(Module):
         super().__init__()
         self.fc1 = Linear(hidden, ffn_hidden, bias=bias, device=device, dtype=dtype)
         self.fc2 = Linear(ffn_hidden, hidden, bias=bias, device=device, dtype=dtype)
-        if activation not in ("gelu", "relu"):
+        if activation not in ("gelu", "relu", "silu"):
             raise ValueError(f"unknown expert activation {activation!r}")
+        self.gated = gated
+        if gated:
+            if activation != "silu":
+                raise ValueError("a gated expert needs activation='silu'")
+            self.gate = Linear(hidden, ffn_hidden, bias=bias, device=device, dtype=dtype)
         self.activation = activation
 
     def forward(self, x):
+        if self.gated:
+            hidden = F.silu(self.gate(x)) * self.fc1(x)
+            return self.fc2(hidden)
         x = self.fc1(x)
         x = F.gelu(x) if self.activation == "gelu" else F.relu(x)
         return self.fc2(x)
@@ -153,6 +176,10 @@ class MoE(Module):
     An expert that receives no token on a step produces no gradient, so its
     parameters keep ``None``; a data-parallel wrapper must either tolerate
     unused parameters or be told about them.
+
+    ``shared_experts`` adds always-on experts that run on every token and are
+    replicated rather than sharded. Their output is added to the routed output
+    and they are never part of the expert-parallel parameter exclusion.
     """
 
     def __init__(
@@ -164,6 +191,8 @@ class MoE(Module):
         ffn_hidden: int | None = None,
         group=None,
         activation: str = "gelu",
+        gated: bool = False,
+        shared_experts: int = 0,
         bias: bool = True,
         device=None,
         dtype=None,
@@ -193,6 +222,7 @@ class MoE(Module):
                     hidden,
                     ffn_hidden,
                     activation=activation,
+                    gated=gated,
                     bias=bias,
                     device=device,
                     dtype=dtype,
@@ -200,6 +230,53 @@ class MoE(Module):
                 for _ in range(self.local_experts)
             ]
         )
+        # Shared experts are replicated: every rank runs them on every token,
+        # so they take no part in the expert sharding or the exclusion set.
+        self.shared = (
+            ModuleList(
+                [
+                    ExpertMLP(
+                        hidden,
+                        ffn_hidden,
+                        activation=activation,
+                        gated=gated,
+                        bias=bias,
+                        device=device,
+                        dtype=dtype,
+                    )
+                    for _ in range(shared_experts)
+                ]
+            )
+            if shared_experts
+            else None
+        )
+
+    def shard_for_ep(self, group) -> None:
+        """Keep only the expert block owned by this rank of ``group``.
+
+        The block is built with every expert so a model can be constructed
+        before the process group exists; the trainer calls this once the
+        expert-parallel mesh is known. It drops the other experts' parameters
+        and rewrites the expert indexing so ``experts[i]`` is local expert
+        ``i``. Calling it again with the same group is a no-op.
+        """
+        world = _group_size(group)
+        if self.num_experts % world:
+            raise ValueError(
+                f"num_experts {self.num_experts} must divide by the group size {world}"
+            )
+        rank = _group_rank(group)
+        local = self.num_experts // world
+        if world == self.world and rank == self.rank and len(self.experts) == local:
+            self.group = group
+            return
+        start = rank * local
+        self.group = group
+        self.world = world
+        self.rank = rank
+        self.local_experts = local
+        self.expert_start = start
+        self.experts = self.experts[start : start + local]
 
     def forward(self, x):
         shape = x.shape
@@ -232,7 +309,28 @@ class MoE(Module):
         # Each rank holds only its experts' contribution; sum them so every
         # rank has the complete block output.
         out = _AllReduceSum.apply(out, self.group)
+        if self.shared is not None:
+            for expert in self.shared:
+                out = out + expert(flat)
         return out.reshape(shape)
+
+
+def prepare_expert_parallel(module, group) -> set[str]:
+    """Shard every :class:`MoE` block in ``module`` onto ``group``.
+
+    Returns the qualified names of the rank-local expert parameters, i.e. the
+    weights that a data-parallel reduction must leave alone. Only meaningful for
+    a pure expert-parallel axis; along a data axis those experts are replicated
+    and must be reduced like any other weight.
+    """
+    found = False
+    for submodule in module.modules():
+        if isinstance(submodule, MoE):
+            submodule.shard_for_ep(group)
+            found = True
+    if not found:
+        raise ValueError("expert parallelism needs at least one MoE block in the policy")
+    return expert_sharded_parameter_names(module)
 
 
 def expert_sharded_parameter_names(module) -> set[str]:
@@ -248,8 +346,6 @@ def expert_sharded_parameter_names(module) -> set[str]:
             continue
         prefix = f"{module_name}." if module_name else ""
         for local in range(submodule.local_experts):
-            names.add(f"{prefix}experts.{local}.fc1.weight")
-            names.add(f"{prefix}experts.{local}.fc1.bias")
-            names.add(f"{prefix}experts.{local}.fc2.weight")
-            names.add(f"{prefix}experts.{local}.fc2.bias")
+            for param_name, _ in submodule.experts[local].named_parameters():
+                names.add(f"{prefix}experts.{local}.{param_name}")
     return names
