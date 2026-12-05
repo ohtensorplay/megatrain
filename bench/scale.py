@@ -76,11 +76,14 @@ class Block(tp.nn.Module):
         batch, seq, hidden = x.shape
         qkv = self.qkv(self.ln1(x))
         q, k, v = qkv.chunk(3, dim=-1)
-        q = q.reshape(batch, seq, self.heads, self.head_dim).transpose(1, 2)
-        k = k.reshape(batch, seq, self.heads, self.head_dim).transpose(1, 2)
-        v = v.reshape(batch, seq, self.heads, self.head_dim).transpose(1, 2)
+        # Under tensor parallelism the projection holds a whole-head slice, so
+        # the head count comes from the local width instead of the global one.
+        local_heads = q.shape[-1] // self.head_dim
+        q = q.reshape(batch, seq, local_heads, self.head_dim).transpose(1, 2)
+        k = k.reshape(batch, seq, local_heads, self.head_dim).transpose(1, 2)
+        v = v.reshape(batch, seq, local_heads, self.head_dim).transpose(1, 2)
         out = tp.nn.functional.scaled_dot_product_attention(q, k, v, is_causal=True)
-        out = out.transpose(1, 2).reshape(batch, seq, hidden)
+        out = out.transpose(1, 2).reshape(batch, seq, local_heads * self.head_dim)
         x = x + self.proj(out)
         return x + self.fc2(tp.nn.functional.gelu(self.fc1(self.ln2(x))))
 
@@ -96,6 +99,7 @@ class GPT(tp.nn.Module):
         layers: int,
         heads: int,
         vocab_parallel: bool = False,
+        group=None,
     ) -> None:
         super().__init__()
         self.tok = tp.nn.Embedding(vocab, hidden)
@@ -103,11 +107,18 @@ class GPT(tp.nn.Module):
         self.blocks = tp.nn.ModuleList([Block(hidden, heads) for _ in range(layers)])
         self.ln_f = tp.nn.LayerNorm(hidden)
         if vocab_parallel:
-            self.head = tp.nn.parallel.VocabParallelHead(hidden, vocab)
+            self.head = tp.nn.parallel.VocabParallelHead(hidden, vocab, group=group)
             self.return_hidden = True
         else:
             self.head = tp.nn.Linear(hidden, vocab, bias=False)
             self.return_hidden = False
+        self.tp_plan = {
+            "tok": "vocab",
+            "blocks.*.qkv": ("qkv", heads),
+            "blocks.*.proj": "row",
+            "blocks.*.fc1": "column",
+            "blocks.*.fc2": "row",
+        }
 
     def forward(self, input_ids):
         position_ids = tp.arange(input_ids.shape[1], device=input_ids.device)
@@ -155,8 +166,16 @@ def main() -> None:
             "hsdp",
             "vocab",
             "vocab-dense",
+            "tp",
+            "tp-dp",
         ],
         default="ddp",
+    )
+    parser.add_argument("--tp-size", type=int, default=0, help="TP axis size for tp/tp-dp")
+    parser.add_argument(
+        "--zero",
+        action="store_true",
+        help="shard optimizer state across the data-parallel group (ZeRO-1)",
     )
     parser.add_argument("--accum", type=int, default=1)
     parser.add_argument("--bucket-mb", type=float, default=25.0)
@@ -188,11 +207,25 @@ def main() -> None:
     world = int(os.environ.get("WORLD_SIZE", "1"))
     local_rank = int(os.environ.get("LOCAL_RANK", "0"))
     use_dist = world > 1 and args.parallel != "none"
-    use_vocab = args.parallel in ("vocab", "vocab-dense")
+    use_tp = args.parallel in ("tp", "tp-dp")
+    use_vocab = args.parallel in ("vocab", "vocab-dense") or use_tp
     if use_dist:
         dist.init_process_group(backend="nccl")
         tp.cuda.set_device(local_rank)
     device = f"cuda:{local_rank}" if tp.cuda.is_available() else "cpu"
+
+    tp_size = args.tp_size or (world if use_tp else 1)
+    if args.parallel == "tp":
+        tp_size = world
+    tp_group = None
+    if use_tp:
+        if world % tp_size:
+            raise SystemExit(f"--tp-size {tp_size} must divide the world size {world}")
+        groups = [
+            dist.new_group(list(range(i * tp_size, (i + 1) * tp_size)))
+            for i in range(world // tp_size)
+        ]
+        tp_group = groups[rank // tp_size]
 
     if args.fused_head and (args.parallel.startswith("fsdp") or use_vocab):
         raise SystemExit("--fused-head needs the head weight unsharded; use none/ddp")
@@ -207,6 +240,7 @@ def main() -> None:
         args.layers,
         args.heads,
         vocab_parallel=use_vocab,
+        group=tp_group,
     )
     model = model.to(device)
     if not args.amp:
@@ -223,7 +257,9 @@ def main() -> None:
         max_grad_norm=None,
         # A vocabulary-sharded head is a data-parallel layout: the trunk still
         # replicates and reduces, the head does not.
-        parallel=("ddp" if use_vocab else args.parallel) if use_dist else "none",
+        parallel=(("ddp" if use_vocab and not use_tp else args.parallel) if use_dist else "none"),
+        parallel_tp_size=tp_size if use_tp else 1,
+        zero_optimizer=args.zero,
         ddp_bucket_mb=args.bucket_mb,
         ddp_gradient_as_bucket_view=args.gradient_as_bucket_view,
         ddp_broadcast_buffers=not args.no_broadcast_buffers,
