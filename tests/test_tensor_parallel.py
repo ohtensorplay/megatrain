@@ -79,6 +79,22 @@ def test_single_rank_tp_matches_reference() -> None:
         assert tp.allclose(actual, expected, atol=1e-6), name
 
 
+def test_single_rank_sequence_parallel_matches_reference() -> None:
+    tp.manual_seed(1)
+    reference = Model()
+    sharded = copy.deepcopy(reference)
+    ids = tp.randint(0, 32, (4, 6))
+
+    expected_out, expected_loss, expected_grads = _run(reference, ids)
+    apply_tensor_parallel(sharded, group=None, plan=PLAN, sequence_parallel=True)
+    actual_out, actual_loss, actual_grads = _run(sharded, ids)
+
+    assert tp.equal(actual_out, expected_out)
+    assert abs(float(actual_loss) - float(expected_loss)) < 1e-6
+    for name, expected in expected_grads.items():
+        assert tp.allclose(actual_grads[name], expected, atol=1e-6), name
+
+
 def test_sharded_parameter_names_cover_tp_modules() -> None:
     tp.manual_seed(0)
     model = Model()
