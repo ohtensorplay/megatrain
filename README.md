@@ -85,6 +85,8 @@ trainer = BaseTrainer(
 )
 ```
 
+`parallel_tp_sequence=True` 在 `tp` / `tp-dp` 上叠加**序列并行**：残差流按序列轴切分，Column 层计算前 all-gather、Row 层把部分和与 reduce-scatter 合成一步，token/position embedding 只保留本 Rank 的位置。模型需在复制型输出头之前调用 `tensorplay.nn.parallel.gather_sequence(x, group, reduce_grad=False)`（`bench/scale.py` 的 GPT 已演示）。
+
 另外两个开关与并行正交：
 
 - `zero_optimizer=True`：在 DP 组上做 ZeRO-1，优化器状态降到 `1 / dp_size`，代价是每步一次参数 all-gather；在无 P2P 的双卡主机上它比 DDP 慢，但显存占用显著下降。
@@ -271,7 +273,7 @@ trainer.train_step(
 ```bash
 python -m tensorplay.distributed.run --nproc-per-node 2 bench/scale.py \
   --parallel tp --steps 12 --warmup 3
-python bench/scaling_suite.py --gpus 2 --modes none ddp zero tp vocab
+python bench/scaling_suite.py --gpus 2 --modes none ddp zero tp tp-sp vocab
 ```
 
 共享主机上 GPU 有不可见租户，表中数字是**同 cell 交错重复 3 轮取最小 step 中位数**（无争用近似），几何为 bf16、2 层、hidden 1024、8 头、vocab 65536：
@@ -288,6 +290,7 @@ python bench/scaling_suite.py --gpus 2 --modes none ddp zero tp vocab
 - 对 torch 原生 DDP 的**绝对吞吐**：`vocab` **+21.5%**，纯 TP **+27.5%**；同策略加速比 1.342× → 1.639× / 1.560×。
 - 这台机器禁用了 P2P、无 NVLink，allreduce 走主机，无法与计算重叠。收益来自**减少通信字节**：词表分片把 `vocab × hidden` 权重移出归约，只交换 hidden 与每 token 归一化；行稀疏 embedding 只发被触达的行。纯 TP 则把每 Rank 的计算量减半。
 - ZeRO-1 在这里更慢是预期的：它用一次参数 all-gather 换 `1 / dp_size` 的优化器状态，定位是显存，不是吞吐。
+- **序列并行（`--tp-sequence`）** 在本几何下是 26.405 ms / 309.4k tok/s、峰值 2,201 MiB：残差与 LayerNorm 的激活按序列切分，但每层多出的 all-gather / reduce-scatter 在这台无 P2P 的主机上超过显存收益（同几何纯 TP 峰值 2,221 MiB，差异可忽略）。它的价值在长序列与更大模型，而不是这台机器的短序列吞吐。
 
 ## 参与开发
 
