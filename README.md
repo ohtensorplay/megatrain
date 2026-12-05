@@ -66,6 +66,10 @@ for metrics in trainer.fit(
 | `tp-dp` | TP 轴 + 剩余 Rank 上的 DDP（TP × DP）。 |
 | `cp` | 纯上下文并行，`parallel_cp_size` 必须等于 world size：每个 Rank 持有连续的一段序列，注意力跨组 all-gather K/V。 |
 | `cp-dp` | 上下文并行 × 数据并行：CP 在内轴切序列，剩余 Rank 跑不同样例。 |
+| `ep` | 纯专家并行：`parallel_ep_size` 必须等于 world size。token 在组内复制，专家按 `num_experts / ep_size` 切给各 Rank；块内做输出 all-reduce、router 权重梯度求和与输入梯度求和。纯 `ep` 不包 DDP：非专家层在相同数据、相同参数下梯度已经完整。 |
+| `ep-dp` | 专家并行 × 数据并行：专家沿 EP 轴切分，剩余 Rank 在 DP 轴跑不同样例。专家参数沿 DP 轴复制并正常归约，非专家参数照常 DDP。 |
+
+专家并行的 MoE 块在 `megatrain/moe.py`（模型块属于训练侧，不放进 TensorPlay 的分片变换层）。专家权重是 rank-local 的，必须排除在 DP 归约之外，`expert_sharded_parameter_names` 负责报告这组名字；`zero_optimizer` 与纯 `ep` 互斥，因为 ZeRO-1 会跨持有不同专家的 Rank 切分优化器状态。`ep-dp` 下专家的 DP 副本各自完整，仍可正常使用 ZeRO-1。
 
 模型用名称计划描述 TP 布局：`parallel_tp_plan={...}`，或在模型上暴露 `tp_plan` 属性/方法。`tok` 的 `"vocab"`、注意力投影的 `("qkv", num_heads)`、MLP 的 `"column"`/`"row"` 都由 `tensorplay.nn.parallel` 提供。TP 分片的梯度在 TP 组内已经完整，DP 轴只负责 token 维的普通归约，因此 `tp-dp` 不需要忽略任何参数。
 
@@ -268,7 +272,7 @@ trainer.train_step(
 
 > 更早版本用"未装 TE"的回退路径做过对比并得到 1.33×；该数据已**作废**，只保留在 [`devdocs/performance.md`](devdocs/performance.md) 的 4.3 附录，用于说明为什么必须先装 TE。TE 安装证据见 [`bench/results/te_install.md`](bench/results/te_install.md)；Bridge/NeMo-RL 在 Python 3.13 装不上的硬原因见 [`bench/results/nvidia_stack_install.md`](bench/results/nvidia_stack_install.md)。
 
-优化项、指标体系与**实测结果**见 [`devdocs/performance.md`](devdocs/performance.md)，原始输出见 [`bench/results/compare_te.md`](bench/results/compare_te.md)。RTX 3090 单卡 A/B：AMP bf16（无 GradScaler）约 2.24× 吞吐、显存 −1.1 GiB；固定 shape 下 `tp.compile(dynamic=False)` 是正优化（+9.5%），`dynamic=True` 才是负优化，已做成 `compile_policy`/`compile_dynamic`；fused AdamW 做成 `fused_optimizer`。对标源码的版本与 commit 只记在本机私有笔记 `devdocs/local/`（不入库）。融合 CE kernel 已实现并实测（§4.6，本地 TP 补丁）；张量并行 × 数据并行、ZeRO-1 与 1F1B 流水线驱动已落地；上下文并行（`cp` / `cp-dp`，all-gather K/V）已落地；专家并行（MoE）与 CP×TP 的完整 3D 组合尚未实现。
+优化项、指标体系与**实测结果**见 [`devdocs/performance.md`](devdocs/performance.md)，原始输出见 [`bench/results/compare_te.md`](bench/results/compare_te.md)。RTX 3090 单卡 A/B：AMP bf16（无 GradScaler）约 2.24× 吞吐、显存 −1.1 GiB；固定 shape 下 `tp.compile(dynamic=False)` 是正优化（+9.5%），`dynamic=True` 才是负优化，已做成 `compile_policy`/`compile_dynamic`；fused AdamW 做成 `fused_optimizer`。对标源码的版本与 commit 只记在本机私有笔记 `devdocs/local/`（不入库）。融合 CE kernel 已实现并实测（§4.6，本地 TP 补丁）；张量并行 × 数据并行、ZeRO-1 与 1F1B 流水线驱动已落地；上下文并行（`cp` / `cp-dp`，all-gather K/V）已落地；专家并行（`ep` / `ep-dp`）已落地并在 Qwen4 形态 MoE 上做了 2 Rank 对拍与双卡基准；CP×TP×EP 的完整 3D 组合尚未实现。
 
 ### 1→2 卡扩展（RTX 5090 ×2）
 
@@ -296,6 +300,40 @@ python bench/scaling_suite.py --gpus 2 --modes none ddp zero tp tp-sp cp vocab
 - ZeRO-1 在这里更慢是预期的：它用一次参数 all-gather 换 `1 / dp_size` 的优化器状态，定位是显存，不是吞吐。
 - **序列并行（`--tp-sequence`）** 在本几何下是 26.405 ms / 309.4k tok/s、峰值 2,201 MiB：残差与 LayerNorm 的激活按序列切分，但每层多出的 all-gather / reduce-scatter 在这台无 P2P 的主机上超过显存收益（同几何纯 TP 峰值 2,221 MiB，差异可忽略）。它的价值在长序列与更大模型，而不是这台机器的短序列吞吐。
 - **上下文并行（`--parallel cp`）** 在本几何下是 30.301 ms / 270.4k tok/s、峰值 2,471 MiB。它把残差与 MLP 的激活降到一半，但注意力要走带显式因果掩码的路径，并每层 all-gather 一次 K/V；在没有 P2P 的主机上这部分通信比省下的显存更贵。它的定位是单卡放不下的长序列，而不是短序列吞吐。
+
+### Qwen4 形态 MoE + 专家并行（RTX 5090 ×2）
+
+`bench/qwen4_train.py` 用发布版 Qwen4 的 block 结构跑真实训练步：单机把 40 层缩到 4 层（仍保持 3 层 gated delta net : 1 层稀疏注意力的分组）、hidden 512、8 查询头 / 2 KV 头、head_dim 128、256 个路由专家（top-8）+ 1 个共享专家、专家宽度 128（gated SwiGLU）、4 条 hyper-connection 残差流、partial rotary 0.25。线性注意力用 chunked gated delta rule（块内三角逆用重复平方，log₂(chunk) 次矩阵乘）；Qwen4 的稀疏注意力把 indexer 冻结，硬 top-k 选块不带梯度，序列长度不超过 `budget + ratio - 1` 时退化为精确因果注意力。
+
+**未对齐项**：PLE（逐层 n-gram 词法嵌入）与 MTP 头。PLE 表是 `10M × 2048`，单机放不下，而且它是冻结/辅助参数，不进入语言模型梯度；MTP 头是额外的训练目标。两者都在 `models/qwen4.py` 的 docstring 里写明。
+
+```bash
+# 单卡稠密（256 个专家全在一张卡上）
+python bench/qwen4_train.py --corpus corpus.txt --parallel none \
+  --steps 10 --warmup 4 --batch 4 --seq 256
+# 2 卡 DDP：batch 按 Rank 切开，专家复制
+python -m tensorplay.distributed.run --nproc-per-node 2 bench/qwen4_train.py \
+  --corpus corpus.txt --parallel ddp --ep-size 1 --steps 10 --warmup 4 --batch 4 --seq 256
+# 2 卡纯专家并行：token 复制，128 个专家 / Rank
+python -m tensorplay.distributed.run --nproc-per-node 2 bench/qwen4_train.py \
+  --corpus corpus.txt --parallel ep --ep-size 2 --steps 10 --warmup 4 --batch 4 --seq 256
+```
+
+RTX 5090 ×2，同机交错重复 3 轮、取 step 中位数：
+
+![Qwen4 形态 MoE：step、吞吐、峰值显存与每 Rank 参数](bench/results/qwen4_ep_5090.svg)
+
+| 配置 | step ms | tokens/s | 峰值 MiB | 每 Rank 参数 |
+|---|---:|---:|---:|---:|
+| 单卡，稠密 256 专家 | 610.8 | 1,676 | 4,885 | 220.2M |
+| DDP ×2，稠密 256 专家 | 638.4 | 3,208（全局；1,604 / Rank） | 5,711 | 220.2M |
+| **专家并行 EP=2** | **324.1** | **3,159** | **3,302** | **119.5M** |
+
+- EP 把 step 压到单卡的 **1.88×**、DDP 的 **1.97×**；峰值显存是单卡的 **0.68×**，每 Rank 只持有 119.5M 参数。同样显存下 EP 能装下约 2 倍的专家。
+- 本几何下 EP 与 DDP 的全局吞吐接近（3,159 vs 3,208 tok/s），差别在显存与模型容量：DDP 的每个 Rank 仍要放下全部 256 个专家，EP 只放一半。
+- 数学正确性有 2 Rank 全参数对拍：`bench/qwen4_numerics.py` 让每个 Rank 构造稠密 8 专家模型与 EP=2 的 4 专家模型，比较前向 logits、loss 和 65 个梯度（阈值 3e-4），输出 `QWEN4_NUMERICS_OK`。DDP 的专家参数归约边界由 `tests/test_moe.py` 与 trainer 的排除集合覆盖。
+- 路由是 softmax + top-k 重归一，没有 aux loss、capacity factor 或 token drop；专家循环逐专家扫全 batch，代价随本地专家数线性增长，是教学级 dispatch（生产实现会按目标专家排序 token）。`router_aux_loss_coef` 仍在 checkpoint 契约里，但本训练 forward 不产生该辅助损失。
+- 只测训练步吞吐与数值一致性，未做长时间收敛验证；loss 曲线只用于确认训练在动，不作为精度结论。
 
 ### CIFAR-10 ResNet-18（对 InfiniTrain / torch）
 
@@ -344,4 +382,4 @@ RTX 5090 单卡，同机交错重复 3 轮、取 step 中位数（共享主机�
 
 ## 验证状态
 
-CPU 单元测试覆盖数值正确性、累积一致性、裁剪、scheduler、打包、checksum、恢复与 checkpoint artifacts（99 个，GPU 项在无卡时自动跳过）；新增的单秩 TP 测试要求分片模型与稠密参考的前向、loss 和全部梯度一致。GPU 侧做了 **RTX 3090 单卡、同模型/同 dtype/同 token 预算** 的 head-to-head（含已安装的 Megatron-Core + Transformer Engine），以及 RTX 5090 ×2 的 1→2 扩展测量；TP 的数学正确性另有 2 Rank 分片对拍（`bench/tp_numerics.py`），CP 的数学正确性有 2 Rank 全参数对拍（`bench/cp_numerics.py`）。多卡长时间收敛、专家并行、设备插件与端到端 RL 吞吐尚未验证；上下文并行已有 2 Rank 前向/梯度对拍（`bench/cp_numerics.py`）与双卡基准；CIFAR-10 ResNet-18 训练步有 RTX 5090 同机对拍（`bench/cifar_resnet.py`），compute 步比 InfiniTrain 快 3.3%、比 torch 快 5.8%，但长训练收敛精度尚未验证，不应据此宣称整体性能。融合 CE 的数值与显存结论有独立测试（`tests/test_fused_ce.py`）和 TP 侧 CUDA 测试（`test/nn/test_nn_functional.py`）。
+CPU 单元测试覆盖数值正确性、累积一致性、裁剪、scheduler、打包、checksum、恢复与 checkpoint artifacts（111 个，GPU 项在无卡时自动跳过）；新增的单秩 TP 测试要求分片模型与稠密参考的前向、loss 和全部梯度一致。GPU 侧做了 **RTX 3090 单卡、同模型/同 dtype/同 token 预算** 的 head-to-head（含已安装的 Megatron-Core + Transformer Engine），以及 RTX 5090 ×2 的 1→2 扩展测量；TP 的数学正确性另有 2 Rank 分片对拍（`bench/tp_numerics.py`），CP 的数学正确性有 2 Rank 全参数对拍（`bench/cp_numerics.py`），专家并行的数学正确性有 2 Rank 全参数对拍（`bench/qwen4_numerics.py`）与双卡训练步基准。多卡长时间收敛、设备插件与端到端 RL 吞吐尚未验证；上下文并行已有 2 Rank 前向/梯度对拍（`bench/cp_numerics.py`）与双卡基准；Qwen4 形态的 MoE 训练栈已能跑通前向/反向与 EP=2 训练步，但 PLE/MTP 未实现、长训练收敛未验证；CIFAR-10 ResNet-18 训练步有 RTX 5090 同机对拍（`bench/cifar_resnet.py`），compute 步比 InfiniTrain 快 3.3%、比 torch 快 5.8%，但长训练收敛精度尚未验证，不应据此宣称整体性能。融合 CE 的数值与显存结论有独立测试（`tests/test_fused_ce.py`）和 TP 侧 CUDA 测试（`test/nn/test_nn_functional.py`）。

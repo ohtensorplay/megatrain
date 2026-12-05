@@ -1,0 +1,64 @@
+{
+  "geometry": {
+    "model": "Qwen4-shaped MoE decoder",
+    "structure": "4 layers, 3 linear-attention + 1 sparse-attention per group, 4 hyper-connection streams, partial rotary 0.25",
+    "attention": "8 query heads, 2 KV heads, head_dim 128; 16 linear key heads, 32 linear value heads",
+    "experts": "256 routed experts, top-8 + 1 shared expert, width 128, gated SwiGLU",
+    "hidden_size": 512,
+    "sequence": 256,
+    "batch": 4,
+    "dtype": "float32",
+    "optimizer": "AdamW",
+    "steps": 10,
+    "warmup": 4,
+    "gpus": "RTX 5090 x2 (no P2P, no NVLink)",
+    "metric": "median of three interleaved rounds, each round's step time is the median of 10 timed steps"
+  },
+  "runs": [
+    {
+      "name": "single GPU",
+      "parallel": "none",
+      "world": 1,
+      "step_ms": 610.773,
+      "step_ms_rounds": [611.738, 610.773, 610.228],
+      "tokens_per_second": 1676.56,
+      "tokens_per_second_rounds": [1673.92, 1676.56, 1678.06],
+      "peak_mib": 4885.13,
+      "parameters_per_rank": 220199648,
+      "loss_first": 3.96507,
+      "loss_last": 3.40236
+    },
+    {
+      "name": "DDP, 2 GPU",
+      "parallel": "ddp",
+      "world": 2,
+      "step_ms": 638.439,
+      "step_ms_rounds": [663.672, 627.656, 638.439],
+      "tokens_per_second": 1603.91,
+      "tokens_per_second_rounds": [1542.93, 1631.47, 1603.91],
+      "tokens_per_second_global": 3207.8,
+      "peak_mib": 5711.15,
+      "parameters_per_rank": 220199648,
+      "loss_first": 5.10987,
+      "loss_last": 3.00571
+    },
+    {
+      "name": "expert parallel, 2 GPU",
+      "parallel": "ep",
+      "world": 2,
+      "step_ms": 324.103,
+      "step_ms_rounds": [324.103, 325.957, 323.183],
+      "tokens_per_second": 3159.49,
+      "tokens_per_second_rounds": [3159.49, 3141.52, 3168.49],
+      "peak_mib": 3301.79,
+      "parameters_per_rank": 119536352,
+      "loss_first": 3.97041,
+      "loss_last": 3.40332
+    }
+  ],
+  "notes": [
+    "Expert parallelism replicates the token batch on every rank and splits the 256 experts into 128 per rank; DDP splits the batch and replicates all experts.",
+    "Tokens per second is the local rate the trainer reports. For DDP the two ranks see different windows, so the aggregate rate is twice the local rate.",
+    "Peak memory is the device peak of one step after warmup; loss is the language-model cross entropy of the benchmark corpus."
+  ]
+}
