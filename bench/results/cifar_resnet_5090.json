@@ -1,0 +1,28 @@
+{
+  "geometry": {
+    "dataset": "CIFAR-10",
+    "model": "ResNet-18 (3x3 stem, no maxpool)",
+    "batch": 128,
+    "image_size": 32,
+    "dtype": "fp32",
+    "optimizer": "SGD(momentum=0.9, weight_decay=5e-4)",
+    "device": "RTX 5090",
+    "steps": 40,
+    "warmup": 10,
+    "rounds": 3,
+    "statistic": "median of the three per-round step-time medians, interleaved"
+  },
+  "compute": [
+    {"name": "TensorPlay", "step_ms": 9.11, "images_per_second": 14053, "peak_mib": 960},
+    {"name": "InfiniTrain", "step_ms": 9.41, "images_per_second": 13606, "peak_mib": null},
+    {"name": "torch", "step_ms": 9.64, "images_per_second": 13272, "peak_mib": 2362}
+  ],
+  "data_pipeline": [
+    {"name": "TensorPlay", "step_ms": 9.90, "images_per_second": 12935, "peak_mib": 962}
+  ],
+  "notes": [
+    "compute mode preloads a fixed batch; data mode runs pad-4 random crop and flip with a producer thread",
+    "InfiniTrain compute has no comparable peak-memory reading; its 20-epoch log reports 11,701 MiB for the full training run",
+    "InfiniTrain 20-epoch end-to-end log: 11,719 img/s final, 12,848 img/s best epoch"
+  ]
+}
