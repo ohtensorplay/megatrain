@@ -208,18 +208,26 @@ class BaseTrainer:
 
     def _build_parallel_policy(self, policy):
         strategy = self._parallel_strategy()
-        if strategy == "none":
+        if strategy in ("none", "independent"):
+            # "independent" means the process group exists but nothing is
+            # reduced; the caller wants ranks to run side by side.
             return policy
         import tensorplay.distributed as dist
 
         if not dist.is_available() or not dist.is_initialized():
             raise RuntimeError(f"parallel={strategy!r} requires an initialized process group")
+        sharded_heads = self._vocab_shard_names(policy)
+        if sharded_heads and strategy != "ddp":
+            raise ValueError(
+                "a vocabulary-sharded head already splits the output projection "
+                f"across ranks, so parallel={strategy!r} would shard it a second "
+                "time; use parallel='ddp' (or 'none') with this model"
+            )
         if strategy == "ddp":
             from tensorplay.nn.parallel import DistributedDataParallel
 
-            ignore = self._vocab_shard_names(policy)
-            if ignore:
-                policy._ddp_params_and_buffers_to_ignore = ignore
+            if sharded_heads:
+                policy._ddp_params_and_buffers_to_ignore = sharded_heads
             return DistributedDataParallel(
                 policy,
                 device_ids=[tp.cuda.current_device()],
