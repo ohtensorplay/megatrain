@@ -308,6 +308,8 @@ python bench/scaling_suite.py --gpus 2 --modes none ddp zero tp tp-sp cp vocab
 **未对齐项**：PLE（逐层 n-gram 词法嵌入）与 MTP 头。PLE 表是 `10M × 2048`，单机放不下，而且它是冻结/辅助参数，不进入语言模型梯度；MTP 头是额外的训练目标。两者都在 `models/qwen4.py` 的 docstring 里写明。
 
 ```bash
+# 语料是本地 Python 标准库源码首尾拼接（约 8 MB，目标 0–255 字节直出）；
+# 它只保证有可学的字节分布，不代表真实文本的收敛质量。
 # 单卡稠密（256 个专家全在一张卡上）
 python bench/qwen4_train.py --corpus corpus.txt --parallel none \
   --steps 10 --warmup 4 --batch 4 --seq 256
