@@ -10,7 +10,7 @@
 
 | 层 | 负责 |
 | --- | --- |
-| megaTrain（本仓库） | 优化器、FSDP/compile、AMP、梯度裁剪、microbatch 累积、打包、checkpoint/RNG/恢复、通用 CE/KL 目标 |
+| megaTrain（本仓库） | 优化器、DDP/FSDP/HSDP/TP×DP/ZeRO、compile、AMP、梯度裁剪、microbatch 累积、打包、checkpoint/RNG/恢复、通用 CE/KL 目标 |
 | megaRL | GRPO/PPO/DAPO/蒸馏/DPO 算法实现、陈旧度、奖励、异步控制器、Rust 控制面与权重织物 |
 | TensorPlay | 算子、autograd、设备插件 |
 
@@ -50,6 +50,60 @@ for metrics in trainer.fit(
 
 `TrainSample.loss_mask` 标记**目标 token**：prompt/padding 为 0。长文档按 `max_tokens` 和 `alignment`（CP/TP 训练可用 `2 * CP * TP`）切窗后按 token 预算打包，`cu_seqlens` 供 varlen attention 使用。
 
+## 并行策略
+
+并行是 `TrainerConfig` 的一部分，`BaseTrainer` 在构造优化器之前完成布局转换，因此优化器看到的就是最终参数对象。
+
+| `parallel` | 机制 |
+| --- | --- |
+| `none` | 单进程，不建进程组。 |
+| `independent` | 进程组存在但不做任何归约，用来隔离多 Rank 同机争用。 |
+| `ddp` | 副本参数 + 分桶梯度 all-reduce；支持 `ddp_bucket_mb`、`ddp_gradient_as_bucket_view`、`ddp_broadcast_buffers`。 |
+| `fsdp` | 整模型 `fully_shard`。 |
+| `fsdp-blocks` | 逐 block + root 的 `fully_shard`，让 all-gather / reduce-scatter 与邻块计算重叠。 |
+| `hsdp` | 二维 `(replicate, shard)` mesh；`parallel_replicate_size` 控制复制轴。 |
+| `tp` | 纯张量并行，`parallel_tp_size` 必须等于 world size。 |
+| `tp-dp` | TP 轴 + 剩余 Rank 上的 DDP（TP × DP）。 |
+
+模型用名称计划描述 TP 布局：`parallel_tp_plan={...}`，或在模型上暴露 `tp_plan` 属性/方法。`tok` 的 `"vocab"`、注意力投影的 `("qkv", num_heads)`、MLP 的 `"column"`/`"row"` 都由 `tensorplay.nn.parallel` 提供。TP 分片的梯度在 TP 组内已经完整，DP 轴只负责 token 维的普通归约，因此 `tp-dp` 不需要忽略任何参数。
+
+```python
+trainer = BaseTrainer(
+    model,
+    TrainerConfig(
+        device="cuda",
+        parallel="tp",
+        parallel_tp_size=2,
+        parallel_tp_plan={
+            "tok": "vocab",
+            "blocks.*.qkv": ("qkv", 8),
+            "blocks.*.proj": "row",
+            "blocks.*.fc1": "column",
+            "blocks.*.fc2": "row",
+        },
+    ),
+)
+```
+
+另外两个开关与并行正交：
+
+- `zero_optimizer=True`：在 DP 组上做 ZeRO-1，优化器状态降到 `1 / dp_size`，代价是每步一次参数 all-gather；在无 P2P 的双卡主机上它比 DDP 慢，但显存占用显著下降。
+- `sparse_grad_embeddings=True`：大 embedding 表按被触达的行做稀疏归约，未触达行在两边都是零，所以归约是精确的。
+
+词表分片输出头是一种**模型布局**，不是并行策略：head 的权重按词表行分给各 Rank，每步只交换 hidden 与每 token 的 max/sum。用 `sft_loss_vocab_parallel` 训练它：
+
+```python
+from megatrain import sft_loss_vocab_parallel
+
+trainer = BaseTrainer(
+    model,  # model.head = tp.nn.parallel.VocabParallelHead(hidden, vocab)
+    TrainerConfig(device="cuda", parallel="ddp", sparse_grad_embeddings=True),
+)
+trainer.train_step(batch, loss_fn=sft_loss_vocab_parallel, loss_kwargs={"head": model.head})
+```
+
+`VocabParallelHead` 由模型构造（可传 `group=` 指定词表分片组）；trainer 在 `ddp` 下自动把该权重移出梯度归约，与 `fsdp`/`hsdp` 组合会直接报错，因为那会把同一个头二次分片。
+
 ## 自定义目标
 
 `loss_fn(logits, tensor_batch, **kwargs) -> (loss, diagnostics)`：
@@ -82,6 +136,7 @@ checkpoint 为原子发布 + `LATEST` 指针 + 按 mtime 裁剪；`extra` sideca
 | 能力 | 位置 |
 | --- | --- |
 | AdamW / StatelessAdam、可注入优化器 | `trainer.py`, `stateless_adam.py` |
+| DDP / FSDP / HSDP / 张量并行 × 数据并行 / ZeRO-1 | `trainer.py` |
 | FSDP `fully_shard` + `no_sync` 累积、`tp.compile`（fixed-shape/dynamic）、fused AdamW | `trainer.py` |
 | AMP autocast + GradScaler | `trainer.py` |
 | 全局梯度裁剪 + `train/grad_norm` 遥测 | `trainer.py` |
@@ -93,7 +148,7 @@ checkpoint 为原子发布 + `LATEST` 指针 + 按 mtime 裁剪；`extra` sideca
 ## 测试
 
 ```bash
-make check        # lint + 格式检查 + license header + 64 个单测（GPU 项自动跳过）
+make check        # lint + 格式检查 + license header + 94 个单测（GPU 项自动跳过）
 make hooks        # 安装 pre-commit 与 commit-msg 钩子
 make bench-guard  # 打印当前 GPU 是否安静到可以计时
 ```
@@ -207,7 +262,32 @@ trainer.train_step(
 
 > 更早版本用"未装 TE"的回退路径做过对比并得到 1.33×；该数据已**作废**，只保留在 [`devdocs/performance.md`](devdocs/performance.md) 的 4.3 附录，用于说明为什么必须先装 TE。TE 安装证据见 [`bench/results/te_install.md`](bench/results/te_install.md)；Bridge/NeMo-RL 在 Python 3.13 装不上的硬原因见 [`bench/results/nvidia_stack_install.md`](bench/results/nvidia_stack_install.md)。
 
-优化项、指标体系与**实测结果**见 [`devdocs/performance.md`](devdocs/performance.md)，原始输出见 [`bench/results/compare_te.md`](bench/results/compare_te.md)。RTX 3090 单卡 A/B：AMP bf16（无 GradScaler）约 2.24× 吞吐、显存 −1.1 GiB；固定 shape 下 `tp.compile(dynamic=False)` 是正优化（+9.5%），`dynamic=True` 才是负优化，已做成 `compile_policy`/`compile_dynamic`；fused AdamW 做成 `fused_optimizer`。对标源码的版本与 commit 只记在本机私有笔记 `devdocs/local/`（不入库）。融合 CE kernel 已实现并实测（§4.6，本地 TP 补丁）；张量/流水线等 6D 并行尚未实现。
+优化项、指标体系与**实测结果**见 [`devdocs/performance.md`](devdocs/performance.md)，原始输出见 [`bench/results/compare_te.md`](bench/results/compare_te.md)。RTX 3090 单卡 A/B：AMP bf16（无 GradScaler）约 2.24× 吞吐、显存 −1.1 GiB；固定 shape 下 `tp.compile(dynamic=False)` 是正优化（+9.5%），`dynamic=True` 才是负优化，已做成 `compile_policy`/`compile_dynamic`；fused AdamW 做成 `fused_optimizer`。对标源码的版本与 commit 只记在本机私有笔记 `devdocs/local/`（不入库）。融合 CE kernel 已实现并实测（§4.6，本地 TP 补丁）；张量并行 × 数据并行、ZeRO-1 与 1F1B 流水线驱动已落地；专家并行 / 上下文并行与完整 3D 组合尚未实现。
+
+### 1→2 卡扩展（RTX 5090 ×2）
+
+`bench/scale.py` 按"每 GPU 固定 4×1024 token、全局 batch 随卡数翻倍"计分；`bench/scaling_suite.py` 驱动配置矩阵，`bench/tp_numerics.py` 在 2 Rank 上把 TP 的各分片梯度与稠密参考逐片对拍。
+
+```bash
+python -m tensorplay.distributed.run --nproc-per-node 2 bench/scale.py \
+  --parallel tp --steps 12 --warmup 3
+python bench/scaling_suite.py --gpus 2 --modes none ddp zero tp vocab
+```
+
+共享主机上 GPU 有不可见租户，表中数字是**同 cell 交错重复 3 轮取最小 step 中位数**（无争用近似），几何为 bf16、2 层、hidden 1024、8 头、vocab 65536：
+
+| 配置 | 1 卡 step | 2 卡 step | 1→2 加速比 | 2 卡吞吐 |
+|---|---:|---:|---:|---:|
+| torch 原生 DDP | 18.712 ms | 27.892 ms | **1.342×** | 293.7k tok/s |
+| megaTrain DDP | 17.057 ms | 30.482 ms | 1.119× | 268.7k tok/s |
+| megaTrain DDP + ZeRO-1 | — | 36.872 ms | — | 222.2k tok/s |
+| 词表分片头（`vocab-dense`） | — | 28.114 ms | — | 291.4k tok/s |
+| **词表分片头 + 行稀疏 embedding（`vocab`）** | 18.802 ms | **22.950 ms** | **1.639×** | **357.0k tok/s** |
+| **纯张量并行（`tp`）** | 17.057 ms | **21.871 ms** | **1.560×** | **374.6k tok/s** |
+
+- 对 torch 原生 DDP 的**绝对吞吐**：`vocab` **+21.5%**，纯 TP **+27.5%**；同策略加速比 1.342× → 1.639× / 1.560×。
+- 这台机器禁用了 P2P、无 NVLink，allreduce 走主机，无法与计算重叠。收益来自**减少通信字节**：词表分片把 `vocab × hidden` 权重移出归约，只交换 hidden 与每 token 归一化；行稀疏 embedding 只发被触达的行。纯 TP 则把每 Rank 的计算量减半。
+- ZeRO-1 在这里更慢是预期的：它用一次参数 all-gather 换 `1 / dp_size` 的优化器状态，定位是显存，不是吞吐。
 
 ## 参与开发
 
@@ -230,4 +310,4 @@ trainer.train_step(
 
 ## 验证状态
 
-CPU 单元测试覆盖数值正确性、累积一致性、裁剪、scheduler、打包、checksum、恢复与 checkpoint artifacts（64 个，GPU 项在无卡时自动跳过）。GPU 侧做了 **RTX 3090 单卡、同模型/同 dtype/同 token 预算** 的 head-to-head（含已安装的 Megatron-Core + Transformer Engine）；多卡收敛、6D 并行、设备插件与端到端 RL 吞吐尚未验证，不应据此宣称整体性能。融合 CE 的数值与显存结论有独立测试（`tests/test_fused_ce.py`）和 TP 侧 CUDA 测试（`test/nn/test_nn_functional.py`）。
+CPU 单元测试覆盖数值正确性、累积一致性、裁剪、scheduler、打包、checksum、恢复与 checkpoint artifacts（94 个，GPU 项在无卡时自动跳过）；新增的单秩 TP 测试要求分片模型与稠密参考的前向、loss 和全部梯度一致。GPU 侧做了 **RTX 3090 单卡、同模型/同 dtype/同 token 预算** 的 head-to-head（含已安装的 Megatron-Core + Transformer Engine），以及 RTX 5090 ×2 的 1→2 扩展测量；TP 的数学正确性另有 2 Rank 分片对拍（`bench/tp_numerics.py`）。多卡长时间收敛、专家/上下文并行、设备插件与端到端 RL 吞吐尚未验证，不应据此宣称整体性能。融合 CE 的数值与显存结论有独立测试（`tests/test_fused_ce.py`）和 TP 侧 CUDA 测试（`test/nn/test_nn_functional.py`）。
