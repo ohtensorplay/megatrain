@@ -30,6 +30,13 @@ HERE = Path(__file__).resolve().parent
 REPO = HERE.parent
 
 
+def mode_args(mode: str) -> list[str]:
+    """Translate a suite mode into scale.py flags."""
+    if mode == "zero":
+        return ["--parallel", "ddp", "--zero"]
+    return ["--parallel", mode]
+
+
 def run_cell(args, mode: str, world: int) -> dict:
     fd, out_path = tempfile.mkstemp(prefix=f"scale-{mode}-{world}-", suffix=".json")
     os.close(fd)
@@ -43,8 +50,7 @@ def run_cell(args, mode: str, world: int) -> dict:
         str(HERE / "scale.py"),
         "--out-json",
         out_path,
-        "--parallel",
-        mode,
+        *mode_args(mode),
         "--steps",
         str(args.steps),
         "--warmup",
@@ -96,7 +102,17 @@ def main() -> None:
     parser.add_argument(
         "--modes",
         nargs="+",
-        default=["none", "independent", "ddp", "fsdp", "fsdp-blocks", "vocab-dense", "vocab"],
+        default=[
+            "none",
+            "independent",
+            "ddp",
+            "zero",
+            "fsdp",
+            "fsdp-blocks",
+            "tp",
+            "vocab-dense",
+            "vocab",
+        ],
     )
     parser.add_argument("--steps", type=int, default=12)
     parser.add_argument("--warmup", type=int, default=3)
