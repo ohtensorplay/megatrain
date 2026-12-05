@@ -73,11 +73,13 @@ class Block(tp.nn.Module):
         self.fc2 = tp.nn.Linear(4 * hidden, hidden)
 
     def forward(self, x):
-        batch, seq, hidden = x.shape
         qkv = self.qkv(self.ln1(x))
         q, k, v = qkv.chunk(3, dim=-1)
         # Under tensor parallelism the projection holds a whole-head slice, so
         # the head count comes from the local width instead of the global one.
+        # With sequence parallelism the projection has also gathered the full
+        # sequence, which may be longer than the incoming residual shard.
+        batch, seq = q.shape[0], q.shape[1]
         local_heads = q.shape[-1] // self.head_dim
         q = q.reshape(batch, seq, local_heads, self.head_dim).transpose(1, 2)
         k = k.reshape(batch, seq, local_heads, self.head_dim).transpose(1, 2)
@@ -127,6 +129,10 @@ class GPT(tp.nn.Module):
         for block in self.blocks:
             x = block(x)
         x = self.ln_f(x)
+        if getattr(self, "sequence_parallel", False):
+            # The output head and loss expect every position. The consumer is
+            # replicated, so the backward keeps this rank's sequence slice.
+            x = tp.nn.parallel.gather_sequence(x, self.head.group, reduce_grad=False)
         return x if self.return_hidden else self.head(x)
 
 
@@ -172,6 +178,11 @@ def main() -> None:
         default="ddp",
     )
     parser.add_argument("--tp-size", type=int, default=0, help="TP axis size for tp/tp-dp")
+    parser.add_argument(
+        "--tp-sequence",
+        action="store_true",
+        help="sequence-shard the TP residual stream (tensor + sequence parallel)",
+    )
     parser.add_argument(
         "--zero",
         action="store_true",
@@ -246,6 +257,7 @@ def main() -> None:
     if not args.amp:
         model = model.to(tp.bfloat16)
     model.return_hidden = bool(args.fused_head or use_vocab)
+    model.sequence_parallel = bool(use_tp and args.tp_sequence)
 
     config = TrainerConfig(
         device=device,
@@ -259,6 +271,12 @@ def main() -> None:
         # replicates and reduces, the head does not.
         parallel=(("ddp" if use_vocab and not use_tp else args.parallel) if use_dist else "none"),
         parallel_tp_size=tp_size if use_tp else 1,
+        parallel_tp_plan=(
+            {**model.tp_plan, **({"pos": "sequence"} if args.tp_sequence else {})}
+            if use_tp
+            else None
+        ),
+        parallel_tp_sequence=bool(use_tp and args.tp_sequence),
         zero_optimizer=args.zero,
         ddp_bucket_mb=args.bucket_mb,
         ddp_gradient_as_bucket_view=args.gradient_as_bucket_view,
