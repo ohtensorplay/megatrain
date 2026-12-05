@@ -113,6 +113,7 @@ def main() -> None:
             "fsdp-blocks",
             "tp",
             "tp-sp",
+            "cp",
             "vocab-dense",
             "vocab",
         ],
