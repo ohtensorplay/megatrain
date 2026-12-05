@@ -334,6 +334,7 @@ RTX 5090 ×2，同机交错重复 3 轮、取 step 中位数：
 - 数学正确性有 2 Rank 全参数对拍：`bench/qwen4_numerics.py` 让每个 Rank 构造稠密 8 专家模型与 EP=2 的 4 专家模型，比较前向 logits、loss 和 65 个梯度（阈值 3e-4），输出 `QWEN4_NUMERICS_OK`。DDP 的专家参数归约边界由 `tests/test_moe.py` 与 trainer 的排除集合覆盖。
 - 路由是 softmax + top-k 重归一，没有 aux loss、capacity factor 或 token drop；专家循环逐专家扫全 batch，代价随本地专家数线性增长，是教学级 dispatch（生产实现会按目标专家排序 token）。`router_aux_loss_coef` 仍在 checkpoint 契约里，但本训练 forward 不产生该辅助损失。
 - 只测训练步吞吐与数值一致性，未做长时间收敛验证；loss 曲线只用于确认训练在动，不作为精度结论。
+- `ep-dp` 在 2 Rank 上的数据轴路径（`--ep-size 1`，即专家不切分、纯 DDP 归约）已跑通；真正的二维组合 `EP=2 × DP=2` 需要 4 Rank，本机未实跑。
 
 ### CIFAR-10 ResNet-18（对 InfiniTrain / torch）
 
