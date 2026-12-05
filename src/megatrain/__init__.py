@@ -19,14 +19,17 @@ from .losses import (
     sft_loss_with_head,
     token_logprobs,
 )
+from .moe import ExpertMLP, MoE, expert_sharded_parameter_names
 from .pipeline import PipelineRunner
 from .stateless_adam import StatelessAdam
 from .trainer import BaseTrainer
 
 __all__ = [
     "BaseTrainer",
+    "ExpertMLP",
     "KL_ESTIMATORS",
     "LOSS_TYPES",
+    "MoE",
     "PipelineRunner",
     "StatelessAdam",
     "TensorBatch",
@@ -35,6 +38,7 @@ __all__ = [
     "TrainerConfig",
     "approx_kl",
     "collate",
+    "expert_sharded_parameter_names",
     "pack_samples",
     "sft_loss",
     "sft_loss_vocab_parallel",
