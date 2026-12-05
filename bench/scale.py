@@ -27,6 +27,12 @@ Parallel modes:
 ``vocab`` / ``vocab-dense``
     data parallelism with the output projection's vocabulary split across
     ranks. ``vocab`` also reduces large embedding gradients row-wise.
+``cp`` / ``cp-dp``
+    context parallelism: the sequence is split into one contiguous block per
+    rank, attention gathers the group's key/value blocks, and the token block
+    (``cp-dp``: the example) is reduced across ranks. The per-GPU token budget
+    is unchanged, so the reported global tokens/step still covers the whole
+    batch.
 
 Launch with the TensorPlay launcher::
 
@@ -84,7 +90,11 @@ class Block(tp.nn.Module):
         q = q.reshape(batch, seq, local_heads, self.head_dim).transpose(1, 2)
         k = k.reshape(batch, seq, local_heads, self.head_dim).transpose(1, 2)
         v = v.reshape(batch, seq, local_heads, self.head_dim).transpose(1, 2)
-        out = tp.nn.functional.scaled_dot_product_attention(q, k, v, is_causal=True)
+        cp_group = getattr(self, "cp_group", None)
+        if cp_group is None:
+            out = tp.nn.functional.scaled_dot_product_attention(q, k, v, is_causal=True)
+        else:
+            out = tp.nn.parallel.context_parallel_attention(q, k, v, cp_group, is_causal=True)
         out = out.transpose(1, 2).reshape(batch, seq, local_heads * self.head_dim)
         x = x + self.proj(out)
         return x + self.fc2(tp.nn.functional.gelu(self.fc1(self.ln2(x))))
@@ -114,6 +124,8 @@ class GPT(tp.nn.Module):
         else:
             self.head = tp.nn.Linear(hidden, vocab, bias=False)
             self.return_hidden = False
+        self.cp_group = None
+        self.position_offset = 0
         self.tp_plan = {
             "tok": "vocab",
             "blocks.*.qkv": ("qkv", heads),
@@ -123,10 +135,11 @@ class GPT(tp.nn.Module):
         }
 
     def forward(self, input_ids):
-        position_ids = tp.arange(input_ids.shape[1], device=input_ids.device)
+        position_ids = self.position_offset + tp.arange(input_ids.shape[1], device=input_ids.device)
         position_ids = position_ids.unsqueeze(0).expand(input_ids.shape[0], -1)
         x = self.tok(input_ids) + self.pos(position_ids)
         for block in self.blocks:
+            block.cp_group = self.cp_group
             x = block(x)
         x = self.ln_f(x)
         if getattr(self, "sequence_parallel", False):
@@ -136,12 +149,23 @@ class GPT(tp.nn.Module):
         return x if self.return_hidden else self.head(x)
 
 
-def build_batch(vocab: int, seq: int, batch: int, device: str, seed: int) -> TensorBatch:
+def build_batch(
+    vocab: int,
+    seq: int,
+    batch: int,
+    device: str,
+    seed: int,
+    *,
+    seq_start: int = 0,
+    local_seq: int | None = None,
+) -> TensorBatch:
     tp.manual_seed(seed)
     samples = []
+    shortest = seq if local_seq is None else local_seq
     for _ in range(batch):
         ids = [int(v) for v in tp.randint(0, vocab, (seq,)).tolist()]
-        samples.append(TrainSample(token_ids=ids, loss_mask=[1] * seq))
+        ids = ids[seq_start : seq_start + shortest]
+        samples.append(TrainSample(token_ids=ids, loss_mask=[1] * shortest))
     return TensorBatch(collate(samples), device=device)
 
 
@@ -174,10 +198,15 @@ def main() -> None:
             "vocab-dense",
             "tp",
             "tp-dp",
+            "cp",
+            "cp-dp",
         ],
         default="ddp",
     )
     parser.add_argument("--tp-size", type=int, default=0, help="TP axis size for tp/tp-dp")
+    parser.add_argument(
+        "--cp-size", type=int, default=0, help="context-parallel axis size for cp/cp-dp"
+    )
     parser.add_argument(
         "--tp-sequence",
         action="store_true",
@@ -219,6 +248,7 @@ def main() -> None:
     local_rank = int(os.environ.get("LOCAL_RANK", "0"))
     use_dist = world > 1 and args.parallel != "none"
     use_tp = args.parallel in ("tp", "tp-dp")
+    use_cp = args.parallel in ("cp", "cp-dp")
     use_vocab = args.parallel in ("vocab", "vocab-dense") or use_tp
     if use_dist:
         dist.init_process_group(backend="nccl")
@@ -237,6 +267,19 @@ def main() -> None:
             for i in range(world // tp_size)
         ]
         tp_group = groups[rank // tp_size]
+
+    cp_size = args.cp_size or (world if use_cp else 1)
+    cp_group = None
+    cp_rank = 0
+    if use_cp and use_dist:
+        if world % cp_size:
+            raise SystemExit(f"--cp-size {cp_size} must divide the world size {world}")
+        cp_groups = [
+            dist.new_group(list(range(i * cp_size, (i + 1) * cp_size)))
+            for i in range(world // cp_size)
+        ]
+        cp_group = cp_groups[rank // cp_size]
+        cp_rank = rank % cp_size
 
     if args.fused_head and (args.parallel.startswith("fsdp") or use_vocab):
         raise SystemExit("--fused-head needs the head weight unsharded; use none/ddp")
@@ -258,6 +301,8 @@ def main() -> None:
         model = model.to(tp.bfloat16)
     model.return_hidden = bool(args.fused_head or use_vocab)
     model.sequence_parallel = bool(use_tp and args.tp_sequence)
+    model.cp_group = cp_group
+    model.position_offset = cp_rank * (args.seq // cp_size) if use_cp else 0
 
     config = TrainerConfig(
         device=device,
@@ -277,6 +322,7 @@ def main() -> None:
             else None
         ),
         parallel_tp_sequence=bool(use_tp and args.tp_sequence),
+        parallel_cp_size=cp_size if use_cp else 1,
         zero_optimizer=args.zero,
         ddp_bucket_mb=args.bucket_mb,
         ddp_gradient_as_bucket_view=args.gradient_as_bucket_view,
@@ -285,7 +331,24 @@ def main() -> None:
         parallel_replicate_size=args.replicate_size,
     )
     trainer = BaseTrainer(model, config)
-    batch = build_batch(args.vocab, args.seq, args.batch, device, args.seed + 1000 * rank)
+    if use_cp:
+        # Each context-parallel group splits one sequence; the data-parallel
+        # axis (if any) gets a different example batch. The last token of a
+        # block is not a next-token target inside that block, so the local loss
+        # is a mean over ``local_seq - 1`` predictions.
+        local_seq = args.seq // cp_size
+        dp_index = rank // cp_size
+        batch = build_batch(
+            args.vocab,
+            args.seq,
+            args.batch,
+            device,
+            args.seed + 1000 * dp_index,
+            seq_start=cp_rank * local_seq,
+            local_seq=local_seq,
+        )
+    else:
+        batch = build_batch(args.vocab, args.seq, args.batch, device, args.seed + 1000 * rank)
 
     if use_vocab:
         loss_fn = sft_loss_vocab_parallel
