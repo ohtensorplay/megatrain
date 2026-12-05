@@ -64,6 +64,8 @@ for metrics in trainer.fit(
 | `hsdp` | 二维 `(replicate, shard)` mesh；`parallel_replicate_size` 控制复制轴。 |
 | `tp` | 纯张量并行，`parallel_tp_size` 必须等于 world size。 |
 | `tp-dp` | TP 轴 + 剩余 Rank 上的 DDP（TP × DP）。 |
+| `cp` | 纯上下文并行，`parallel_cp_size` 必须等于 world size：每个 Rank 持有连续的一段序列，注意力跨组 all-gather K/V。 |
+| `cp-dp` | 上下文并行 × 数据并行：CP 在内轴切序列，剩余 Rank 跑不同样例。 |
 
 模型用名称计划描述 TP 布局：`parallel_tp_plan={...}`，或在模型上暴露 `tp_plan` 属性/方法。`tok` 的 `"vocab"`、注意力投影的 `("qkv", num_heads)`、MLP 的 `"column"`/`"row"` 都由 `tensorplay.nn.parallel` 提供。TP 分片的梯度在 TP 组内已经完整，DP 轴只负责 token 维的普通归约，因此 `tp-dp` 不需要忽略任何参数。
 
@@ -86,6 +88,8 @@ trainer = BaseTrainer(
 ```
 
 `parallel_tp_sequence=True` 在 `tp` / `tp-dp` 上叠加**序列并行**：残差流按序列轴切分，Column 层计算前 all-gather、Row 层把部分和与 reduce-scatter 合成一步，token/position embedding 只保留本 Rank 的位置。模型需在复制型输出头之前调用 `tensorplay.nn.parallel.gather_sequence(x, group, reduce_grad=False)`（`bench/scale.py` 的 GPT 已演示）。
+
+`parallel_cp_size>1` 时 trainer 在模型上写入 `cp_group` / `cp_size` / `cp_rank`，并让模型自己切序列：每个 Rank 只在前向里处理 `sequence / cp_size` 个 token，位置 id 要带全局偏移。注意力调用 `tensorplay.nn.parallel.context_parallel_attention(q, k, v, cp_group, is_causal=True)`，它 all-gather 组内 K/V，并给本地 query 施加带块偏移的因果掩码；反向把 K/V 梯度 reduce-scatter 回各自的块。参数在两个轴上仍完全复制，梯度按整 world 做一次普通 DDP 归约即可，因为 CP 与 DP 的 token 互不重叠。序列被切块后，每块最后一个 token 不作为该块内部的下一 token 目标，这与逐块计算 loss 的实现一致。
 
 另外两个开关与并行正交：
 
@@ -264,7 +268,7 @@ trainer.train_step(
 
 > 更早版本用"未装 TE"的回退路径做过对比并得到 1.33×；该数据已**作废**，只保留在 [`devdocs/performance.md`](devdocs/performance.md) 的 4.3 附录，用于说明为什么必须先装 TE。TE 安装证据见 [`bench/results/te_install.md`](bench/results/te_install.md)；Bridge/NeMo-RL 在 Python 3.13 装不上的硬原因见 [`bench/results/nvidia_stack_install.md`](bench/results/nvidia_stack_install.md)。
 
-优化项、指标体系与**实测结果**见 [`devdocs/performance.md`](devdocs/performance.md)，原始输出见 [`bench/results/compare_te.md`](bench/results/compare_te.md)。RTX 3090 单卡 A/B：AMP bf16（无 GradScaler）约 2.24× 吞吐、显存 −1.1 GiB；固定 shape 下 `tp.compile(dynamic=False)` 是正优化（+9.5%），`dynamic=True` 才是负优化，已做成 `compile_policy`/`compile_dynamic`；fused AdamW 做成 `fused_optimizer`。对标源码的版本与 commit 只记在本机私有笔记 `devdocs/local/`（不入库）。融合 CE kernel 已实现并实测（§4.6，本地 TP 补丁）；张量并行 × 数据并行、ZeRO-1 与 1F1B 流水线驱动已落地；专家并行 / 上下文并行与完整 3D 组合尚未实现。
+优化项、指标体系与**实测结果**见 [`devdocs/performance.md`](devdocs/performance.md)，原始输出见 [`bench/results/compare_te.md`](bench/results/compare_te.md)。RTX 3090 单卡 A/B：AMP bf16（无 GradScaler）约 2.24× 吞吐、显存 −1.1 GiB；固定 shape 下 `tp.compile(dynamic=False)` 是正优化（+9.5%），`dynamic=True` 才是负优化，已做成 `compile_policy`/`compile_dynamic`；fused AdamW 做成 `fused_optimizer`。对标源码的版本与 commit 只记在本机私有笔记 `devdocs/local/`（不入库）。融合 CE kernel 已实现并实测（§4.6，本地 TP 补丁）；张量并行 × 数据并行、ZeRO-1 与 1F1B 流水线驱动已落地；上下文并行（`cp` / `cp-dp`，all-gather K/V）已落地；专家并行（MoE）与 CP×TP 的完整 3D 组合尚未实现。
 
 ### 1→2 卡扩展（RTX 5090 ×2）
 
@@ -273,7 +277,7 @@ trainer.train_step(
 ```bash
 python -m tensorplay.distributed.run --nproc-per-node 2 bench/scale.py \
   --parallel tp --steps 12 --warmup 3
-python bench/scaling_suite.py --gpus 2 --modes none ddp zero tp tp-sp vocab
+python bench/scaling_suite.py --gpus 2 --modes none ddp zero tp tp-sp cp vocab
 ```
 
 共享主机上 GPU 有不可见租户，表中数字是**同 cell 交错重复 3 轮取最小 step 中位数**（无争用近似），几何为 bf16、2 层、hidden 1024、8 头、vocab 65536：
@@ -291,6 +295,7 @@ python bench/scaling_suite.py --gpus 2 --modes none ddp zero tp tp-sp vocab
 - 这台机器禁用了 P2P、无 NVLink，allreduce 走主机，无法与计算重叠。收益来自**减少通信字节**：词表分片把 `vocab × hidden` 权重移出归约，只交换 hidden 与每 token 归一化；行稀疏 embedding 只发被触达的行。纯 TP 则把每 Rank 的计算量减半。
 - ZeRO-1 在这里更慢是预期的：它用一次参数 all-gather 换 `1 / dp_size` 的优化器状态，定位是显存，不是吞吐。
 - **序列并行（`--tp-sequence`）** 在本几何下是 26.405 ms / 309.4k tok/s、峰值 2,201 MiB：残差与 LayerNorm 的激活按序列切分，但每层多出的 all-gather / reduce-scatter 在这台无 P2P 的主机上超过显存收益（同几何纯 TP 峰值 2,221 MiB，差异可忽略）。它的价值在长序列与更大模型，而不是这台机器的短序列吞吐。
+- **上下文并行（`--parallel cp`）** 在本几何下是 30.301 ms / 270.4k tok/s、峰值 2,471 MiB。它把残差与 MLP 的激活降到一半，但注意力要走带显式因果掩码的路径，并每层 all-gather 一次 K/V；在没有 P2P 的主机上这部分通信比省下的显存更贵。它的定位是单卡放不下的长序列，而不是短序列吞吐。
 
 ## 参与开发
 
@@ -313,4 +318,4 @@ python bench/scaling_suite.py --gpus 2 --modes none ddp zero tp tp-sp vocab
 
 ## 验证状态
 
-CPU 单元测试覆盖数值正确性、累积一致性、裁剪、scheduler、打包、checksum、恢复与 checkpoint artifacts（94 个，GPU 项在无卡时自动跳过）；新增的单秩 TP 测试要求分片模型与稠密参考的前向、loss 和全部梯度一致。GPU 侧做了 **RTX 3090 单卡、同模型/同 dtype/同 token 预算** 的 head-to-head（含已安装的 Megatron-Core + Transformer Engine），以及 RTX 5090 ×2 的 1→2 扩展测量；TP 的数学正确性另有 2 Rank 分片对拍（`bench/tp_numerics.py`）。多卡长时间收敛、专家/上下文并行、设备插件与端到端 RL 吞吐尚未验证，不应据此宣称整体性能。融合 CE 的数值与显存结论有独立测试（`tests/test_fused_ce.py`）和 TP 侧 CUDA 测试（`test/nn/test_nn_functional.py`）。
+CPU 单元测试覆盖数值正确性、累积一致性、裁剪、scheduler、打包、checksum、恢复与 checkpoint artifacts（99 个，GPU 项在无卡时自动跳过）；新增的单秩 TP 测试要求分片模型与稠密参考的前向、loss 和全部梯度一致。GPU 侧做了 **RTX 3090 单卡、同模型/同 dtype/同 token 预算** 的 head-to-head（含已安装的 Megatron-Core + Transformer Engine），以及 RTX 5090 ×2 的 1→2 扩展测量；TP 的数学正确性另有 2 Rank 分片对拍（`bench/tp_numerics.py`），CP 的数学正确性有 2 Rank 全参数对拍（`bench/cp_numerics.py`）。多卡长时间收敛、专家并行、设备插件与端到端 RL 吞吐尚未验证；上下文并行已有 2 Rank 前向/梯度对拍（`bench/cp_numerics.py`）与双卡基准，不应据此宣称整体性能。融合 CE 的数值与显存结论有独立测试（`tests/test_fused_ce.py`）和 TP 侧 CUDA 测试（`test/nn/test_nn_functional.py`）。
