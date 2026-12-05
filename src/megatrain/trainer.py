@@ -117,6 +117,7 @@ class BaseTrainer:
             except ImportError:  # pragma: no cover
                 pass
         self.policy = policy
+        self._dp_group = None
         # Forward hooks receive the full TensorBatch so packed/varlen models can
         # use attention_mask, position_ids and cu_seqlens, not just input_ids.
         self.forward_fn = forward_fn or (lambda model, batch: model(batch.input_ids))
@@ -126,7 +127,11 @@ class BaseTrainer:
         self._device_type = (
             "cuda" if str(self.config.device).startswith("cuda") else str(self.config.device)
         )
-        params = list(policy.parameters())
+        # Parallelism can replace parameter objects (tensor parallelism splits
+        # a weight into rank-local shards), so it is applied before the
+        # optimizer captures the parameter list.
+        self.policy = self._build_parallel_policy(self.policy)
+        params = list(self.policy.parameters())
         self._params = params
         if optimizer is None and self.config.optimizer_kind == "stateless_adam":
             optimizer = StatelessAdam(
@@ -145,6 +150,8 @@ class BaseTrainer:
             weight_decay=self.config.weight_decay,
             **self._adam_kwargs(),
         )
+        if self.config.zero_optimizer:
+            self.optimizer = self._shard_optimizer(self.optimizer, params)
         self.step_count = 0
         self._amp_enabled = bool(self.config.amp) and self._device_type != "cpu"
         self._amp_dtype = getattr(tp, self.config.amp_dtype) if self._amp_enabled else None
@@ -153,7 +160,6 @@ class BaseTrainer:
         self._scaler_enabled = self._amp_enabled and self.config.amp_dtype == "float16"
         self.scaler = tp.amp.GradScaler(self._device_type, enabled=self._scaler_enabled)
         self._compiled: Callable | None = None
-        self.policy = self._build_parallel_policy(self.policy)
         if self.config.compile_policy:
             self._compiled = tp.compile(
                 self._policy_logits,
@@ -217,12 +223,15 @@ class BaseTrainer:
         if not dist.is_available() or not dist.is_initialized():
             raise RuntimeError(f"parallel={strategy!r} requires an initialized process group")
         sharded_heads = self._vocab_shard_names(policy)
-        if sharded_heads and strategy != "ddp":
+        tp_strategies = ("tp", "tp-dp")
+        if sharded_heads and strategy not in ("ddp",) + tp_strategies:
             raise ValueError(
                 "a vocabulary-sharded head already splits the output projection "
                 f"across ranks, so parallel={strategy!r} would shard it a second "
                 "time; use parallel='ddp' (or 'none') with this model"
             )
+        if strategy in tp_strategies:
+            return self._build_tensor_parallel(policy, strategy, sharded_heads)
         if strategy == "ddp":
             from tensorplay.nn.parallel import DistributedDataParallel
 
@@ -262,6 +271,89 @@ class BaseTrainer:
             )
             return fully_shard(policy, mesh=mesh)
         raise ValueError(f"unknown parallel strategy: {strategy!r}")
+
+    def _build_tensor_parallel(self, policy, strategy, vocab_shards=None):
+        """Split projections across a TP mesh, then replicate along the DP axis."""
+        import tensorplay.distributed as dist
+        from tensorplay.distributed.device_mesh import init_device_mesh
+        from tensorplay.nn.parallel import DistributedDataParallel, apply_tensor_parallel
+
+        world = dist.get_world_size()
+        tp_size = int(self.config.parallel_tp_size)
+        if tp_size < 1:
+            raise ValueError("parallel_tp_size must be >= 1")
+        if world % tp_size:
+            raise ValueError(f"parallel_tp_size {tp_size} must divide the world size {world}")
+        dp_size = world // tp_size
+        if strategy == "tp" and dp_size != 1:
+            raise ValueError(
+                "parallel='tp' is pure tensor parallelism and needs "
+                f"parallel_tp_size == world ({world}); use 'tp-dp' for a hybrid"
+            )
+        if strategy == "tp-dp" and dp_size == 1:
+            raise ValueError(
+                "parallel='tp-dp' needs a data-parallel axis, so "
+                "parallel_tp_size must be smaller than the world size"
+            )
+        plan = self.config.parallel_tp_plan
+        if plan is None:
+            plan = getattr(policy, "tp_plan", None)
+            if callable(plan):
+                plan = plan()
+        if not plan:
+            raise ValueError(
+                "parallel='tp' needs a plan: set parallel_tp_plan or expose `tp_plan` on the model"
+            )
+        if dp_size == 1:
+            mesh = init_device_mesh("cuda", (tp_size,), mesh_dim_names=("tp",))
+            tp_group = mesh.get_group()
+            dp_group = None
+        else:
+            mesh = init_device_mesh("cuda", (dp_size, tp_size), mesh_dim_names=("dp", "tp"))
+            tp_group = mesh["tp"].get_group()
+            dp_group = mesh["dp"]
+        apply_tensor_parallel(policy, tp_group, plan)
+        if dp_size == 1:
+            return policy
+        # Every TP shard has the same shape on the ranks of one TP column, and
+        # the TP collectives already produced the exact gradient for that
+        # shard. The remaining work is the ordinary data-parallel reduction
+        # over tokens, which is what DDP does on the dp axis; nothing is
+        # ignored here.
+        self._dp_group = dp_group.get_group() if hasattr(dp_group, "get_group") else dp_group
+        return DistributedDataParallel(
+            policy,
+            device_ids=[tp.cuda.current_device()],
+            process_group=self._dp_group,
+            bucket_cap_mb=self.config.ddp_bucket_mb,
+            gradient_as_bucket_view=self.config.ddp_gradient_as_bucket_view,
+            broadcast_buffers=self.config.ddp_broadcast_buffers,
+            sparse_grad_params=self._sparse_grad_parameters(policy),
+        )
+
+    def _shard_optimizer(self, optimizer, params):
+        """Wrap the optimizer in ZeRO-1 over the data-parallel group."""
+        import tensorplay.distributed as dist
+        from tensorplay.distributed.optim import ZeroRedundancyOptimizer
+
+        if not dist.is_available() or not dist.is_initialized():
+            raise RuntimeError("zero_optimizer requires an initialized process group")
+        group = self._dp_group
+        if dist.get_world_size(group) < 2:
+            return optimizer
+        if isinstance(optimizer, tp.optim.AdamW):
+            return ZeroRedundancyOptimizer(
+                params,
+                tp.optim.AdamW,
+                process_group=group,
+                lr=self.config.learning_rate,
+                betas=self.config.adam_betas,
+                eps=self.config.adam_eps,
+                weight_decay=self.config.weight_decay,
+                **self._adam_kwargs(),
+            )
+        defaults = dict(getattr(optimizer, "defaults", {}))
+        return ZeroRedundancyOptimizer(params, type(optimizer), process_group=group, **defaults)
 
     # -- subclass hooks --------------------------------------------------
     def _adam_kwargs(self) -> dict[str, Any]:

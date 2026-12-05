@@ -64,6 +64,12 @@ class TrainerConfig:
                     over ``world_size / parallel_replicate_size`` ranks and
                     replicated over the rest. Best of both when a group fits
                     in one node.
+    ``tp``          tensor parallelism over ``parallel_tp_size`` ranks: the
+                    model plan splits attention/MLP projections and the
+                    vocabulary table inside each rank group, and the remaining
+                    ranks form the data-parallel axis.
+    ``tp-dp``       tensor parallelism on the ``tp`` mesh axis plus DDP on the
+                    ``dp`` axis (3-D style hybrid: TP x DP).
 
     A vocabulary-sharded output projection is a *model layout*: the trainer
     detects it under ``ddp`` and keeps its weight out of the reduction, because
@@ -73,6 +79,31 @@ class TrainerConfig:
     parallel_replicate_size: int = 1
     """Mesh axes for ``hsdp``: the replicate axis size; the shard axis takes
     the remaining ranks. ``1`` degenerates to plain ``fsdp``."""
+
+    parallel_tp_size: int = 1
+    """Tensor-parallel group size for ``parallel`` in ``tp`` / ``tp-dp``.
+
+    Must divide the world size. ``parallel_tp_size=world`` is pure tensor
+    parallelism; a smaller value leaves a data-parallel axis of
+    ``world / parallel_tp_size`` ranks.
+    """
+
+    parallel_tp_plan: dict | None = None
+    """Module-name (``fnmatch``) to style mapping used by ``tp``.
+
+    Styles: ``column`` (shard output features), ``row`` (shard input
+    features), ``("qkv", num_heads)`` (head-aligned fused projection) and
+    ``vocab`` (shard an embedding table). When unset the trainer looks for a
+    ``tp_plan`` attribute (or method) on the policy.
+    """
+
+    zero_optimizer: bool = False
+    """Shard optimizer state across the data-parallel group (ZeRO-1).
+
+    Each rank owns the state for a disjoint parameter slice; after a local
+    update the full parameters are all-gathered. It trades one extra
+    collective per step for ``1 / dp_size`` of the optimizer memory.
+    """
 
     ddp_bucket_mb: float = 25.0
     ddp_gradient_as_bucket_view: bool = False
