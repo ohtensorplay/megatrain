@@ -153,10 +153,7 @@ class BaseTrainer:
         self._scaler_enabled = self._amp_enabled and self.config.amp_dtype == "float16"
         self.scaler = tp.amp.GradScaler(self._device_type, enabled=self._scaler_enabled)
         self._compiled: Callable | None = None
-        if self.config.fsdp:
-            from tensorplay.distributed.fsdp import fully_shard
-
-            self.policy = fully_shard(policy)
+        self.policy = self._build_parallel_policy(self.policy)
         if self.config.compile_policy:
             self._compiled = tp.compile(
                 self._policy_logits,
@@ -165,6 +162,98 @@ class BaseTrainer:
             )
         if self.config.checkpoint_dir:
             Path(self.config.checkpoint_dir).mkdir(parents=True, exist_ok=True)
+
+    # -- parallelism -----------------------------------------------------
+    def _parallel_strategy(self) -> str:
+        strategy = self.config.parallel
+        if strategy == "none" and self.config.fsdp:
+            # Backwards compatibility: the old boolean flag meant whole-policy
+            # sharding, i.e. the same thing as parallel="fsdp".
+            return "fsdp"
+        return strategy
+
+    def _sparse_grad_parameters(self, policy):
+        """Embedding weights large enough that row-wise reduction pays off.
+
+        Below the threshold a table is touched almost completely each step, so
+        the row bookkeeping would cost more than the dense all-reduce it
+        replaces.
+        """
+        if not self.config.sparse_grad_embeddings:
+            return None
+        from tensorplay.nn import Embedding
+
+        threshold = 8 * 1024 * 1024
+        return [
+            module.weight
+            for module in policy.modules()
+            if isinstance(module, Embedding) and module.weight.numel() >= threshold
+        ]
+
+    def _vocab_shard_names(self, policy) -> set[str]:
+        """Qualified names of vocabulary-sharded projection weights.
+
+        These weights hold different vocabulary rows on each rank, so their
+        gradients must not be summed element-wise by the data-parallel
+        reduction. The head already produces its shard's complete gradient by
+        exchanging hidden states, so exclusion is all that is needed.
+        """
+        from tensorplay.nn.parallel.vocab_parallel import VocabParallelHead
+
+        names = set()
+        for module_name, module in policy.named_modules():
+            if isinstance(module, VocabParallelHead):
+                names.add(f"{module_name}.weight" if module_name else "weight")
+        return names
+
+    def _build_parallel_policy(self, policy):
+        strategy = self._parallel_strategy()
+        if strategy == "none":
+            return policy
+        import tensorplay.distributed as dist
+
+        if not dist.is_available() or not dist.is_initialized():
+            raise RuntimeError(f"parallel={strategy!r} requires an initialized process group")
+        if strategy == "ddp":
+            from tensorplay.nn.parallel import DistributedDataParallel
+
+            ignore = self._vocab_shard_names(policy)
+            if ignore:
+                policy._ddp_params_and_buffers_to_ignore = ignore
+            return DistributedDataParallel(
+                policy,
+                device_ids=[tp.cuda.current_device()],
+                bucket_cap_mb=self.config.ddp_bucket_mb,
+                gradient_as_bucket_view=self.config.ddp_gradient_as_bucket_view,
+                broadcast_buffers=self.config.ddp_broadcast_buffers,
+                sparse_grad_params=self._sparse_grad_parameters(policy),
+            )
+        from tensorplay.distributed.device_mesh import init_device_mesh
+        from tensorplay.distributed.fsdp import fully_shard
+
+        world = dist.get_world_size()
+        if strategy in ("fsdp", "fsdp-blocks"):
+            mesh = init_device_mesh("cuda", (world,))
+            if strategy == "fsdp-blocks":
+                blocks = getattr(policy, "blocks", None)
+                if blocks is None:
+                    raise ValueError(
+                        "parallel='fsdp-blocks' needs the policy to expose a 'blocks' module list"
+                    )
+                for block in blocks:
+                    fully_shard(block, mesh=mesh)
+            return fully_shard(policy, mesh=mesh)
+        if strategy == "hsdp":
+            replicate = self.config.parallel_replicate_size
+            if replicate < 1 or world % replicate:
+                raise ValueError(
+                    f"parallel_replicate_size {replicate} must divide the world size {world}"
+                )
+            mesh = init_device_mesh(
+                "cuda", (replicate, world // replicate), mesh_dim_names=("replicate", "shard")
+            )
+            return fully_shard(policy, mesh=mesh)
+        raise ValueError(f"unknown parallel strategy: {strategy!r}")
 
     # -- subclass hooks --------------------------------------------------
     def _adam_kwargs(self) -> dict[str, Any]:

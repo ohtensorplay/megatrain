@@ -15,6 +15,7 @@ from .losses import (
     LOSS_TYPES,
     TensorBatch,
     sft_loss,
+    sft_loss_vocab_parallel,
     sft_loss_with_head,
     token_logprobs,
 )
@@ -34,6 +35,7 @@ __all__ = [
     "collate",
     "pack_samples",
     "sft_loss",
+    "sft_loss_vocab_parallel",
     "sft_loss_with_head",
     "slice_batch",
     "token_logprobs",
