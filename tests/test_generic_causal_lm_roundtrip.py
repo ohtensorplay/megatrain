@@ -256,3 +256,56 @@ def test_sft_lora_export_and_full_checkpoint_roundtrip_to_megainfer(tmp_path: Pa
     assert set(loaded.layers[0].keys()) == {"qkv_proj", "gate_up_proj"}
     assert loaded.layers[0]["qkv_proj"].rank == 12  # 3 slices * r=4 (k_proj zero-padded)
     assert loaded.layers[0]["gate_up_proj"].rank == 8  # 2 slices * r=4 (up_proj zero-padded)
+
+
+def test_generic_causal_lm_parallel_hooks_and_checkpointing(tmp_path: Path) -> None:
+    """Verify GenericCausalLMForTraining exposes tp_plan, sparse MoE EP hook, and grad ckpt."""
+    from megainfer.contracts import CausalLMGeometry
+
+    from megatrain.moe import prepare_expert_parallel
+
+    ckpt = _write_hf_checkpoint(tmp_path / "dense_hooks", model_type="llama")
+    model, _ = GenericCausalLMForTraining.from_pretrained(ckpt, device="cpu", dtype=tp.float32)
+
+    plan = model.tp_plan()
+    assert plan["layers.0.self_attn.q_proj"] == "column"
+    assert plan["layers.0.self_attn.o_proj"] == "row"
+    assert plan["layers.1.mlp.gate_proj"] == "column"
+    assert plan["layers.1.mlp.down_proj"] == "row"
+
+    # Activation checkpointing forward/backward matches standard autograd closely.
+    ids = tp.tensor([[1, 2, 3, 4, 5]], dtype=tp.long)
+    model.train()
+    logits_plain = model(ids)
+    logits_plain.sum().backward()
+    grad_plain = model.embed_tokens.weight.grad.clone()
+
+    model.zero_grad()
+    model.enable_gradient_checkpointing(True)
+    logits_ckpt = model(ids)
+    logits_ckpt.sum().backward()
+    grad_ckpt = model.embed_tokens.weight.grad.clone()
+    assert float((logits_plain - logits_ckpt).abs().max().item()) < 1e-5
+    assert float((grad_plain - grad_ckpt).abs().max().item()) < 1e-5
+
+    # Sparse GenericTrainingMoE satisfies prepare_expert_parallel protocol (group=None -> world=1).
+    moe_cfg = CausalLMGeometry(
+        model_type="mixtral",
+        vocab_size=32,
+        hidden_size=16,
+        intermediate_size=32,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+        head_dim=8,
+        max_position_embeddings=64,
+        num_experts=4,
+        experts_per_token=2,
+        moe_intermediate_size=16,
+    )
+    moe_model = GenericCausalLMForTraining(moe_cfg, device="cpu", dtype=tp.float32)
+    sharded = prepare_expert_parallel(moe_model, None)
+    assert any("experts.0." in name for name in sharded)
+    out = moe_model(tp.tensor([[1, 2, 3, 4]], dtype=tp.long))
+    out.sum().backward()
+    assert moe_model.layers[0].mlp.gate.weight.grad is not None

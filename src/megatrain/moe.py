@@ -315,8 +315,12 @@ class MoE(Module):
         return out.reshape(shape)
 
 
+def _is_ep_moe(submodule) -> bool:
+    return isinstance(submodule, MoE) or callable(getattr(submodule, "shard_for_ep", None))
+
+
 def prepare_expert_parallel(module, group) -> set[str]:
-    """Shard every :class:`MoE` block in ``module`` onto ``group``.
+    """Shard every expert-parallel MoE block in ``module`` onto ``group``.
 
     Returns the qualified names of the rank-local expert parameters, i.e. the
     weights that a data-parallel reduction must leave alone. Only meaningful for
@@ -325,7 +329,7 @@ def prepare_expert_parallel(module, group) -> set[str]:
     """
     found = False
     for submodule in module.modules():
-        if isinstance(submodule, MoE):
+        if _is_ep_moe(submodule):
             submodule.shard_for_ep(group)
             found = True
     if not found:
@@ -342,7 +346,7 @@ def expert_sharded_parameter_names(module) -> set[str]:
     """
     names = set()
     for module_name, submodule in module.named_modules():
-        if not isinstance(submodule, MoE):
+        if not _is_ep_moe(submodule):
             continue
         prefix = f"{module_name}." if module_name else ""
         for local in range(submodule.local_experts):

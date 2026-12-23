@@ -32,6 +32,7 @@ from megainfer.contracts.embodied_modules import (
     UniversalWorldModel,
 )
 
+from megatrain.adapters import BatchAdapter
 from megatrain.embodied_data import ActionChunkBatch
 
 GenericVLAForTraining = UniversalVLAModel
@@ -96,6 +97,65 @@ def vla_flow_loss(
     }
 
 
+class ActionChunkBatchAdapter(BatchAdapter):
+    """``BatchAdapter`` enabling :class:`ActionChunkBatch` inside :class:`BaseTrainer`."""
+
+    def batch_size(self, batch: ActionChunkBatch) -> int:
+        return int(batch.actions.shape[0])
+
+    def slice(self, batch: ActionChunkBatch, start: int, stop: int) -> ActionChunkBatch:
+        return ActionChunkBatch(
+            proprio=batch.proprio[start:stop],
+            actions=batch.actions[start:stop],
+            action_mask=batch.action_mask[start:stop],
+            embodiment_idx=batch.embodiment_idx[start:stop],
+            text_context=(
+                batch.text_context[start:stop] if batch.text_context is not None else None
+            ),
+            pixel_values=(
+                batch.pixel_values[start:stop] if batch.pixel_values is not None else None
+            ),
+            weights=batch.weights[start:stop] if batch.weights is not None else None,
+            embodiment_ids=batch.embodiment_ids[start:stop],
+            sources=batch.sources[start:stop],
+        )
+
+    def to_device(self, batch: ActionChunkBatch, device: str) -> ActionChunkBatch:
+        return ActionChunkBatch(
+            proprio=batch.proprio.to(device),
+            actions=batch.actions.to(device),
+            action_mask=batch.action_mask.to(device),
+            embodiment_idx=batch.embodiment_idx.to(device),
+            text_context=batch.text_context.to(device) if batch.text_context is not None else None,
+            pixel_values=batch.pixel_values.to(device) if batch.pixel_values is not None else None,
+            weights=batch.weights.to(device) if batch.weights is not None else None,
+            embodiment_ids=batch.embodiment_ids,
+            sources=batch.sources,
+        )
+
+    def loss_weight(self, batch: ActionChunkBatch) -> float:
+        return float(batch.action_mask.float().sum().item()) or 1.0
+
+
+def vla_trainer_forward(
+    model: UniversalVLAModel,
+    batch: ActionChunkBatch,
+    *,
+    noise: tp.Tensor | None = None,
+    sigmas: tp.Tensor | None = None,
+) -> tuple[tp.Tensor, dict[str, tp.Tensor]]:
+    """``forward_fn`` hook for :class:`BaseTrainer` with :class:`UniversalVLAModel`."""
+    return vla_flow_loss(model, batch, noise=noise, sigmas=sigmas)
+
+
+def vla_trainer_loss(
+    model_output: tuple[tp.Tensor, dict[str, tp.Tensor]],
+    _batch: ActionChunkBatch,
+) -> tuple[tp.Tensor, dict[str, tp.Tensor]]:
+    """``loss_fn`` hook for :class:`BaseTrainer` consuming :func:`vla_trainer_forward`."""
+    return model_output
+
+
 def world_model_flow_loss(
     model: UniversalWorldModel,
     *,
@@ -144,6 +204,7 @@ def jepa_world_model_loss(
 
 
 __all__ = [
+    "ActionChunkBatchAdapter",
     "ActionConditionedJEPA",
     "ActionFlowExpert",
     "ActionSpaceSpec",
@@ -165,5 +226,7 @@ __all__ = [
     "jepa_world_model_loss",
     "verify_embodiment_stats_manifest",
     "vla_flow_loss",
+    "vla_trainer_forward",
+    "vla_trainer_loss",
     "world_model_flow_loss",
 ]

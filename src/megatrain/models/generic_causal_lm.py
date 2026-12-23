@@ -256,13 +256,19 @@ class GenericTrainingAttention(nn.Module):
                 probs = tp.softmax(scores, dim=-1)
             attended = probs.to(v_full.dtype) @ v_full
         else:
-            causal = _causal_mask(length, hidden.dtype, hidden.device)
-            padding = (1.0 - attention_mask.to(hidden.dtype)) * -1e4
-            mask = causal.reshape(1, 1, length, length) + padding.reshape(batch, 1, 1, length)
-            sdpa_kwargs: dict[str, Any] = {"attn_mask": mask, "enable_gqa": True}
-            if self.attention_multiplier:
-                sdpa_kwargs["scale"] = self.attention_multiplier
-            attended = F.scaled_dot_product_attention(q, k, v, **sdpa_kwargs)
+            cp_group = getattr(self, "cp_group", None)
+            if cp_group is not None:
+                attended = tp.nn.parallel.context_parallel_attention(
+                    q, k, v, cp_group, is_causal=True
+                )
+            else:
+                causal = _causal_mask(length, hidden.dtype, hidden.device)
+                padding = (1.0 - attention_mask.to(hidden.dtype)) * -1e4
+                mask = causal.reshape(1, 1, length, length) + padding.reshape(batch, 1, 1, length)
+                sdpa_kwargs: dict[str, Any] = {"attn_mask": mask, "enable_gqa": True}
+                if self.attention_multiplier:
+                    sdpa_kwargs["scale"] = self.attention_multiplier
+                attended = F.scaled_dot_product_attention(q, k, v, **sdpa_kwargs)
         flat = attended.transpose(1, 2).reshape(batch, length, -1)
         if attn_gate is not None:
             flat = flat * tp.sigmoid(attn_gate)
@@ -478,6 +484,11 @@ class GenericTrainingMoE(nn.Module):
         self.norm_topk_prob = config.norm_topk_prob
         self.scoring_func = config.moe_scoring_func
         self.routed_scaling_factor = config.routed_scaling_factor
+        self.group = None
+        self.world = 1
+        self.rank = 0
+        self.local_experts = config.num_experts
+        self.expert_start = 0
         gelu_approx = (
             "tanh"
             if config.hidden_act in {"gelu_pytorch_tanh", "gelu_new", "gelu_fast"}
@@ -529,10 +540,40 @@ class GenericTrainingMoE(nn.Module):
             self.shared_expert = None
             self.shared_expert_gate = None
 
+    def shard_for_ep(self, group) -> None:
+        """Partition routed experts across ``group`` for expert parallelism."""
+        from megatrain.moe import _group_rank, _group_size
+
+        world = _group_size(group)
+        if self.num_experts % world:
+            raise ValueError(
+                f"num_experts {self.num_experts} must divide by the group size {world}"
+            )
+        rank = _group_rank(group)
+        local = self.num_experts // world
+        if world == self.world and rank == self.rank and len(self.experts) == local:
+            self.group = group
+            return
+        start = rank * local
+        self.group = group
+        self.world = world
+        self.rank = rank
+        self.local_experts = local
+        self.expert_start = start
+        self.experts = self.experts[start : start + local]
+
     def forward(self, hidden: tp.Tensor) -> tp.Tensor:
         batch, seq_len, width = hidden.shape
         flat = hidden.reshape(-1, width)
-        router_logits = self.gate(flat)
+        if self.group is not None and self.world > 1:
+            from megatrain.moe import _AllReduceSum, _ExpertGateLinear, _SumGradAcrossGroup
+
+            routed_input = _SumGradAcrossGroup.apply(flat, self.group)
+            router_logits = _ExpertGateLinear.apply(routed_input, self.gate.weight, self.group)
+            if self.gate.bias is not None:
+                router_logits = router_logits + self.gate.bias
+        else:
+            router_logits = self.gate(flat)
         score_bias = getattr(self.gate, "e_score_correction_bias", None)
         if self.scoring_func == "sigmoid":
             scores = tp.sigmoid(router_logits.float())
@@ -546,21 +587,22 @@ class GenericTrainingMoE(nn.Module):
             topk_weights = topk_weights / (topk_weights.sum(dim=-1, keepdim=True) + 1e-20)
         topk_weights = topk_weights.to(hidden.dtype)
 
-        routing = tp.zeros(
-            (flat.shape[0], self.num_experts),
-            dtype=hidden.dtype,
-            device=flat.device,
-        )
-        for k_idx in range(self.top_k):
-            expert_col = topk_ids[:, k_idx]
-            w_col = topk_weights[:, k_idx].unsqueeze(-1)
-            one_hot = F.one_hot(expert_col, num_classes=self.num_experts).to(hidden.dtype)
-            routing = routing + one_hot * w_col
-
         out = tp.zeros_like(flat)
-        for expert_idx, expert in enumerate(self.experts):
-            weights_e = routing[:, expert_idx : expert_idx + 1]
-            out = out + expert(flat) * weights_e
+        for local_idx in range(self.local_experts):
+            global_expert = self.expert_start + local_idx
+            matched = topk_ids == global_expert
+            token_index = matched.any(dim=-1).nonzero().reshape(-1)
+            if token_index.numel() == 0:
+                continue
+            gate_weight = (topk_weights * matched.to(topk_weights.dtype)).sum(dim=-1, keepdim=True)[
+                token_index
+            ]
+            expert_out = self.experts[local_idx](flat[token_index]) * gate_weight
+            out = out.index_add(0, token_index, expert_out)
+        if self.group is not None and self.world > 1:
+            from megatrain.moe import _AllReduceSum
+
+            out = _AllReduceSum.apply(out, self.group)
         if self.routed_scaling_factor != 1.0:
             out = out * self.routed_scaling_factor
         if self.shared_expert is not None:
@@ -842,6 +884,8 @@ class GenericCausalLMForTraining(nn.Module):
         self.config = config
         self.device = tp.device(device)
         self.dtype = dtype
+        self.cp_group: Any = None
+        self.gradient_checkpointing: bool = False
         self._source_root: Path | None = None
         self._source_config_path: Path | None = None
         self._source_manifest_path: Path | None = None
@@ -874,6 +918,31 @@ class GenericCausalLMForTraining(nn.Module):
                 device=device,
                 dtype=dtype,
             )
+
+    def enable_gradient_checkpointing(self, enabled: bool = True) -> None:
+        """Toggle activation recomputation per decoder layer during training."""
+        self.gradient_checkpointing = bool(enabled)
+
+    def tp_plan(self) -> dict[str, Any]:
+        """Return a standard Megatron-style tensor-parallel plan for BaseTrainer."""
+        plan: dict[str, Any] = {}
+        for idx, layer in enumerate(self.layers):
+            if getattr(layer, "self_attn", None) is not None and isinstance(
+                layer.self_attn, GenericTrainingAttention
+            ):
+                plan[f"layers.{idx}.self_attn.q_proj"] = "column"
+                plan[f"layers.{idx}.self_attn.k_proj"] = "column"
+                plan[f"layers.{idx}.self_attn.v_proj"] = "column"
+                plan[f"layers.{idx}.self_attn.o_proj"] = "row"
+            mlp = getattr(layer, "mlp", None)
+            if isinstance(mlp, GenericTrainingMLP):
+                plan[f"layers.{idx}.mlp.gate_proj"] = "column"
+                plan[f"layers.{idx}.mlp.up_proj"] = "column"
+                plan[f"layers.{idx}.mlp.down_proj"] = "row"
+            elif isinstance(mlp, GenericTrainingPlainMLP):
+                plan[f"layers.{idx}.mlp.fc1"] = "column"
+                plan[f"layers.{idx}.mlp.down_proj"] = "row"
+        return plan
 
     @classmethod
     def from_pretrained(
@@ -930,9 +999,20 @@ class GenericCausalLMForTraining(nn.Module):
             )
             hidden = self.embed_tokens(input_ids) * self.config.embedding_multiplier
         num_loops = max(1, self.config.num_loops)
+        use_ckpt = self.gradient_checkpointing and self.training
+        ckpt_fn = None
+        if use_ckpt:
+            from tensorplay.utils.checkpoint import checkpoint as ckpt_fn
         for loop_idx in range(num_loops):
             for layer in self.layers:
-                hidden = layer(hidden, self.rotary, position_ids, mask)
+                if getattr(layer, "self_attn", None) is not None:
+                    layer.self_attn.cp_group = self.cp_group
+                if use_ckpt and ckpt_fn is not None:
+                    hidden = ckpt_fn(
+                        layer, hidden, self.rotary, position_ids, mask, use_reentrant=False
+                    )
+                else:
+                    hidden = layer(hidden, self.rotary, position_ids, mask)
             if loop_idx + 1 < num_loops and not self.config.skip_loop_final_norm:
                 hidden = self.norm(hidden)
         hidden = self.norm(hidden)
