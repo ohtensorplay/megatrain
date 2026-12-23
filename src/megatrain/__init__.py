@@ -22,17 +22,33 @@ from .losses import (
 )
 from .moe import ExpertMLP, MoE, expert_sharded_parameter_names
 from .pipeline import PipelineRunner
-from .search import (
-    TrainingBlackBoxVerifier,
-    TrainingRecipeSpace,
-    TrainingSearchSession,
-    check_gpu_quiet,
-    compute_model_digest,
-    detect_hardware_target,
-    load_locked_trainer_config,
-)
 from .stateless_adam import StatelessAdam
 from .trainer import BaseTrainer
+
+_SEARCH_EXPORTS = frozenset(
+    {
+        "TrainingBlackBoxVerifier",
+        "TrainingRecipeSpace",
+        "TrainingSearchSession",
+        "check_gpu_quiet",
+        "compute_model_digest",
+        "detect_hardware_target",
+        "load_locked_trainer_config",
+    }
+)
+
+
+def __getattr__(name: str):
+    if name in _SEARCH_EXPORTS:
+        from . import search
+
+        return getattr(search, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | _SEARCH_EXPORTS)
+
 
 __all__ = [
     "AuxModuleSpec",

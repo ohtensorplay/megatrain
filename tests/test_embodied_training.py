@@ -21,6 +21,7 @@ from megainfer.contracts import (
     WorldModelGeometry,
 )
 
+from megatrain import BaseTrainer, TrainerConfig
 from megatrain.embodied_data import (
     EmbodiedSample,
     collate_embodied,
@@ -28,6 +29,7 @@ from megatrain.embodied_data import (
     load_embodied_jsonl,
 )
 from megatrain.models.generic_vla import (
+    ActionChunkBatchAdapter,
     GenericJEPAForTraining,
     GenericVLAForTraining,
     GenericWorldModelForTraining,
@@ -35,6 +37,8 @@ from megatrain.models.generic_vla import (
     jepa_world_model_loss,
     verify_embodiment_stats_manifest,
     vla_flow_loss,
+    vla_trainer_forward,
+    vla_trainer_loss,
     world_model_flow_loss,
 )
 
@@ -150,6 +154,22 @@ def test_multi_embodiment_collation_norm_stats_and_vla_training_step(tmp_path: P
     opt.zero_grad()
     loss.backward()
     opt.step()
+
+    # Verify VLA also trains cleanly through BaseTrainer with ActionChunkBatchAdapter
+    trainer = BaseTrainer(
+        model,
+        TrainerConfig(
+            device="cpu",
+            learning_rate=1e-3,
+            gradient_accumulation_steps=2,
+            amp=False,
+        ),
+        batch_adapter=ActionChunkBatchAdapter(),
+        forward_fn=vla_trainer_forward,
+    )
+    metrics = trainer.train_step(batch, loss_fn=vla_trainer_loss)
+    assert metrics["train/loss"] > 0.0
+    assert metrics["train/step"] == 1.0
 
 
 def test_generic_world_model_training_step() -> None:
