@@ -11,10 +11,24 @@ from __future__ import annotations
 import importlib
 
 _EXPORTS = {
+    "BlockDiffusionLMGeometry": ".generic_diffusion",
+    "CausalLMGeometry": ".generic_causal_lm",
+    "DiTGeometry": ".generic_diffusion",
+    "AvatarGeometry": ".generic_diffusion",
+    "GenericBlockDiffusionLMForTraining": ".generic_diffusion",
+    "GenericCausalLMConfig": ".generic_causal_lm",
+    "GenericCausalLMForTraining": ".generic_causal_lm",
+    "GenericDiTForTraining": ".generic_diffusion",
+    "GenericAvatarForTraining": ".generic_diffusion",
+    "GenericMultimodalLMForTraining": ".generic_multimodal",
+    "ManifestCausalLMForTraining": ".generic_causal_lm",
     "MiniCPM4Config": ".minicpm4",
     "MiniCPM4ForCausalLM": ".minicpm4",
+    "MultimodalGeometry": ".generic_multimodal",
+    "PortableRotaryCache": ".generic_causal_lm",
     "Qwen4ForCausalLM": ".qwen4",
     "Qwen4TextConfig": ".qwen4",
+    "RotaryCache": ".generic_causal_lm",
 }
 
 

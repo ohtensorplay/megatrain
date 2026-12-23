@@ -26,43 +26,12 @@ import math
 import tensorplay as tp
 import tensorplay.nn as nn
 import tensorplay.nn.functional as F
+from megainfer.contracts.qwen4 import Qwen4TextConfig
 from tensorplay.nn.modules.container import ModuleList
 from tensorplay.nn.modules.linear import Linear
 from tensorplay.nn.modules.module import Module
 
 from ..moe import MoE
-
-
-def _load_checkpoint_contract():
-    """Load the Qwen4 config dataclass from the serving checkout.
-
-    The dataclass is the checkpoint contract, so it must be parsed exactly once
-    from one definition. It is loaded from its own file rather than through
-    ``megalm.models.qwen4`` because that package initializer pulls in every
-    model family, and some of them import optional compiled runtimes and kernel
-    front ends. Those imports must not run in a training process: an optional
-    runtime compiled for a different interpreter raises ``ImportError`` halfway
-    through, leaving the kernel front end loaded, which then probes for a host
-    framework when a stream is created and aborts the process.
-    """
-    import importlib.util
-    import sys
-    from pathlib import Path
-
-    package = importlib.util.find_spec("megalm")
-    if package is None or not package.submodule_search_locations:
-        raise ImportError("the serving package is required for the Qwen4 checkpoint contract")
-    path = Path(next(iter(package.submodule_search_locations))) / "models" / "qwen4" / "config.py"
-    spec = importlib.util.spec_from_file_location("qwen4_checkpoint_contract", path)
-    module = importlib.util.module_from_spec(spec)
-    # Dataclasses resolve their module by name in ``sys.modules`` while the
-    # class body is executed.
-    sys.modules[spec.name] = module
-    spec.loader.exec_module(module)
-    return module.Qwen4TextConfig
-
-
-Qwen4TextConfig = _load_checkpoint_contract()
 
 __all__ = [
     "GatedDeltaNet",

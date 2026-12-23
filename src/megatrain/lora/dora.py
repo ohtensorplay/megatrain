@@ -8,8 +8,8 @@ update is decomposed into a trainable per-output-row magnitude and a normalized
 direction.  The magnitude is initialized from the base weight norm and the
 direction stays frozen at step zero, so injection is lossless.
 
-The adapter export keeps the standard LoRA A/B tensors (readable by megaLM)
-and adds the magnitude vectors with PEFT-style names.  megaLM's generic LoRA
+The adapter export keeps the standard LoRA A/B tensors (readable by megaInfer)
+and adds the magnitude vectors with PEFT-style names.  megaInfer's generic LoRA
 loader does not yet apply the magnitude, so DoRA adapters are train/export
 ready but not yet servable without a matching magnitude-aware kernel.
 """

@@ -6,7 +6,7 @@ This is a LoRA variant, not a standalone quantizer: it follows the QLoRA
 recipe (4-bit NormalFloat weights, double-quantized block scales, bf16 compute
 and trainable high-precision LoRA factors) but exposes exactly the same
 adapter contract as :mod:`megatrain.lora`, so the exported adapter loads into
-``megalm.loading.lora`` unchanged.
+``megainfer.loading.lora`` unchanged.
 
 The NF4 codebook and double-quantization scheme mirror the vendored reference
 in ``tensorplay-main/third_party/torchao/.../nf4/nf4_tensor.py``: codes are
@@ -252,10 +252,20 @@ class NF4Linear(nn.Module):
         return getattr(self, "nf4_bias", None)
 
     def forward(self, x: Any) -> Any:
-        # Fused NF4 dequant+matmul: the packed weight stays resident and no
-        # dense copy is saved for backward, so gradients reach every LoRA
-        # target (unlike a no_grad base, which silently kills q/k/v/gate/up).
-        from megalm.kernels.nf4_gemm import nf4_linear_scratch
+        # Prefer the fused CUDA NF4 kernel when running on CUDA and installed;
+        # fall back to portable TensorPlay dequantize+linear so megaTrain stays
+        # completely decoupled from megaInfer on every backend.
+        nf4_linear_scratch = None
+        if getattr(x.device, "type", str(x.device)) == "cuda":
+            try:
+                from megainfer.kernels.nf4_gemm import nf4_linear_scratch
+            except ImportError:
+                nf4_linear_scratch = None
+
+        if nf4_linear_scratch is None:
+            weight = dequantize_nf4(self.state(), dtype=x.dtype).to(x.device)
+            bias = getattr(self, "nf4_bias", None)
+            return tp.nn.functional.linear(x, weight, bias)
 
         leading = tuple(x.shape[:-1])
         flat = x.reshape(-1, x.shape[-1]).contiguous()
