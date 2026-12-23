@@ -69,7 +69,13 @@ class TrainerConfig:
                     vocabulary table inside each rank group, and the remaining
                     ranks form the data-parallel axis.
     ``tp-dp``       tensor parallelism on the ``tp`` mesh axis plus DDP on the
-                    ``dp`` axis (3-D style hybrid: TP x DP).
+                    ``dp`` axis (2-D hybrid: TP x DP).
+    ``tp-fsdp``     tensor parallelism on the ``tp`` mesh axis plus FSDP
+                    (``fully_shard``) on the ``dp`` axis (2-D hybrid: TP x FSDP).
+    ``tp-cp``       2-D hybrid combining tensor parallelism and context
+                    parallelism (CP x TP).
+    ``tp-cp-dp``    3-D hybrid mesh combining data, context, and tensor
+                    parallelism (DP x CP x TP).
     ``cp``          context parallelism over ``parallel_cp_size`` ranks: each
                     rank owns one contiguous block of the sequence, the
                     residual stream and MLP run on that block, and attention
@@ -191,6 +197,10 @@ class TrainerConfig:
 
     checkpoint_dir: str | None = None
     max_checkpoints: int = 3
+    async_checkpoint: bool = False
+    """Write checkpoint files on a background I/O thread after snapshotting to CPU."""
+    sharded_checkpoint: bool = False
+    """Write rank-sharded format-2 checkpoints (auto-enabled when distributed world > 1)."""
 
 
 __all__ = ["TrainerConfig"]
