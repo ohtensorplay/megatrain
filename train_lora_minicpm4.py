@@ -4,9 +4,9 @@
 """Real LoRA SFT of MiniCPM4-0.5B using only the in-house TensorPlay stack.
 
 Data: Stanford Alpaca's 52k real instruction pairs as plain JSON (stdlib urllib
-only, no datasets-server rate limits). Model/config/RoPE: megaLM's definitions.
+only, no datasets-server rate limits). Model/config/RoPE: megaInfer's definitions.
 Training: megaTrain BaseTrainer + sft_loss. Adapter export: PEFT-compatible
-safetensors readable by megaLM's LoRA loader.
+safetensors readable by megaInfer's LoRA loader.
 """
 
 from __future__ import annotations
@@ -18,7 +18,7 @@ import urllib.request
 from pathlib import Path
 
 import tensorplay as tp
-from megalm.runtime.tokenizer import ModelTokenizer
+from megainfer.runtime.tokenizer import ModelTokenizer
 
 from megatrain import (
     BaseTrainer,
@@ -150,7 +150,7 @@ def main() -> None:
     train, ev = samples[split:], samples[:split]
     print(f"[data] train={len(train)} eval={len(ev)}", flush=True)
 
-    print("[model] loading MiniCPM4 via megaLM config + TensorPlay weights...", flush=True)
+    print("[model] loading MiniCPM4 via megaInfer config + TensorPlay weights...", flush=True)
     model, report = MiniCPM4ForCausalLM.from_pretrained(
         args.model, device="cuda", dtype=tp.bfloat16
     )

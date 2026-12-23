@@ -3,7 +3,7 @@
 """LoRA training layers for TensorPlay (no PyTorch / PEFT dependency).
 
 The injected layers keep the names of the original HuggingFace projections and
-export an adapter that ``megalm.loading.lora.load_lora_adapter`` can serve, so
+export an adapter that ``megainfer.loading.lora.load_lora_adapter`` can serve, so
 the same rank/alpha/targets work on both the training and rollout side.
 """
 
@@ -116,7 +116,7 @@ class LoRAState:
         return out
 
     def export(self, directory: str | Path) -> None:
-        """Write an adapter readable by ``megalm.loading.lora.load_lora_adapter``."""
+        """Write an adapter readable by ``megainfer.loading.lora.load_lora_adapter``."""
         root = Path(directory)
         root.mkdir(parents=True, exist_ok=True)
         config = self.config

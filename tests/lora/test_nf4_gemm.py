@@ -5,7 +5,7 @@
 import pytest
 import tensorplay as tp
 import tensorplay.nn.functional as F
-from megalm.kernels.nf4_gemm import (
+from megainfer.kernels.nf4_gemm import (
     nf4_gemm_backward,
     nf4_gemm_forward,
     nf4_linear,

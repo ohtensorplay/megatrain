@@ -1,11 +1,10 @@
 # Copyright 2026 TensorPlay Authors
 # SPDX-License-Identifier: Apache-2.0
-"""Training-only MiniCPM4 layers built on the shared megaLM model definition.
+"""Training-only MiniCPM4 layers built on the shared ``megainfer.contracts`` SSOT.
 
-megaLM owns the checkpoint contract: :class:`GenericCausalLMConfig` parses
-``config.json`` (MiniCPM scales + LongRoPE) and :class:`GenericRotaryCache`
-materializes the cos/sin tables. This module adds only the autograd-friendly
-forward path that SFT needs; serving keeps using megaLM's fused paged-KV path.
+Uses :class:`CausalLMGeometry` and :class:`RotaryCache` from
+:mod:`megainfer.contracts` with zero duplicated code and zero serving runtime
+imports.
 """
 
 from __future__ import annotations
@@ -16,28 +15,12 @@ from typing import Any
 import tensorplay as tp
 import tensorplay.nn as nn
 import tensorplay.nn.functional as F
-from megalm.models.generic_causal_lm.config import GenericCausalLMConfig as MiniCPM4Config
-from megalm.models.generic_causal_lm.model import GenericRotaryCache as MiniCPMRotary
+from megainfer.contracts.geometry import CausalLMGeometry as MiniCPM4Config
+from megainfer.contracts.rotary import RotaryCache as TrainingRotary
 
 
 class MiniCPM4Error(RuntimeError):
     """Raised for an invalid MiniCPM4 checkpoint for training."""
-
-
-class TrainingRotary(MiniCPMRotary):
-    """Apply the shared megaLM cos/sin tables in an autograd-friendly way."""
-
-    def apply(self, x: tp.Tensor, position_ids: tp.Tensor) -> tp.Tensor:
-        positions = position_ids.reshape(-1)
-        cos = self.cos.index_select(0, positions).to(x.dtype)
-        sin = self.sin.index_select(0, positions).to(x.dtype)
-        shape = (x.shape[0], 1, x.shape[-2], x.shape[-1] // 2)
-        cos, sin = cos.reshape(shape), sin.reshape(shape)
-        first, second = x[..., : shape[-1]], x[..., shape[-1] :]
-        return tp.cat(
-            (first * cos - second * sin, second * cos + first * sin),
-            dim=-1,
-        )
 
 
 _CAUSAL_MASKS: dict[tuple[int, Any, Any], Any] = {}
@@ -221,6 +204,14 @@ class MiniCPM4ForCausalLM(nn.Module):
         hidden = self.norm(hidden)
         # MiniCPM4 ties lm_head to the embedding table.
         return F.linear(hidden, self.embed_tokens.weight) * self.config.logit_scale
+
+    def hf_named_tensors(self) -> dict[str, tp.Tensor]:
+        """Return detached live tensors keyed by canonical HF source names."""
+        return {f"model.{name}": param.detach() for name, param in self.named_parameters()}
+
+    def hf_state_dict(self) -> dict[str, tp.Tensor]:
+        """Export CPU tensors under canonical HuggingFace keys."""
+        return {name: tensor.to("cpu") for name, tensor in self.hf_named_tensors().items()}
 
 
 def load_weights(model: MiniCPM4ForCausalLM, model_path: str | Path) -> dict[str, int]:

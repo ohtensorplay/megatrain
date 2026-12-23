@@ -2,7 +2,7 @@ megaTrain — a TensorPlay training core for pretraining, SFT and post-training
 Copyright 2026 TensorPlay Authors
 
 This product includes software developed by the TensorPlay project and its
-contributors: https://github.com/lexing-2026/TensorPlay
+contributors: https://github.com/bluemoon-o2/TensorPlay
 
 megaTrain is a pure-Python package that depends on TensorPlay, which is
 distributed under its own license; see the dependency list in pyproject.toml.
