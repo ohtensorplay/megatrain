@@ -19,9 +19,10 @@ import pytest
 import tensorplay as tp
 from megainfer.adapters.inspector import inspect_checkpoint
 from megainfer.contracts.request import SamplingParams
+from megainfer.kernels.bindings import bind_kernel_plan
 from megainfer.kernels.ops import KernelPolicy
 from megainfer.loading.lora import load_lora_adapter
-from megainfer.models.generic_causal_lm import GenericCausalLM
+from megainfer.models import load_native_model
 from megainfer.runtime.batch import BatchPhase, ExecutionBatch
 from megainfer.runtime.cache import PagedKVCache
 from megainfer.runtime.engine import Engine, EngineConfig
@@ -120,11 +121,14 @@ def test_forward_logits_match_megainfer_serving_model(
     )
     assert report["unexpected"] == 0
 
-    serving_model, _ = GenericCausalLM.from_pretrained(
+    policy = KernelPolicy(use_triton=False)
+    bindings = bind_kernel_plan(policy, device="cpu", dtype=tp.float32)
+    serving_model, _ = load_native_model(
         ckpt,
         device="cpu",
         dtype=tp.float32,
-        kernel_policy=KernelPolicy(use_triton=False),
+        kernel_policy=policy,
+        kernel_bindings=bindings,
     )
 
     tokens = [3, 11, 27, 5, 19]
