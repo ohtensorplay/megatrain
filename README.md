@@ -1,18 +1,41 @@
-# megaTrain
+<div align="center">
+  <img src="brand/assets/github-banner-1280x320.png" alt="megaTrain — Training in motion. A general training core by TensorPlay" width="1000">
 
-**TensorPlay 生态的通用训练内核**：把"怎么训练"（优化器、FSDP、编译、梯度累积、AMP、梯度裁剪、checkpoint/恢复）从"训练什么目标"（预训练 CE、SFT、蒸馏、RL 策略梯度）中分离出来。
+  <p><strong><a href="https://www.tensorplay.cn/zh-CN/">TensorPlay Mega</a> 生态的通用训练内核。</strong><br><sub>轻装上阵，直抵前沿。</sub></p>
 
-- `megaTrain` 只依赖 TensorPlay，不知道 rollout、reward、policy version 的存在。
-- `megaRL` 等后训练框架依赖 `megaTrain`，在其上实现 RL 算法与异步控制面。
-- 这不是玩具实现：前向/反向/优化器/checksum 校验都是真实逻辑；CPU 上的 tiny 模型只用于确定性单元测试。
+  <p>
+    <a href="https://www.tensorplay.cn/zh-CN/projects/megatrain">官网</a> ·
+    <a href="https://www.tensorplay.cn/docs/">文档</a> ·
+    <a href="https://mega.tensorplay.cn/">MegaHub</a> ·
+    <a href="#边界">边界</a> ·
+    <a href="#安装">安装</a> ·
+    <a href="#并行策略">并行策略</a> ·
+    <a href="#参与开发">参与开发</a> ·
+    <a href="./CONTRIBUTING.md">贡献指南</a>
+  </p>
+  <p>
+    <img src="https://img.shields.io/badge/python-%E2%89%A53.12-23347A?style=flat-square&logo=python&logoColor=white" alt="Python 3.12+">
+    <a href="https://www.tensorplay.cn/zh-CN/"><img src="https://img.shields.io/badge/ecosystem-TensorPlay%20Mega-23347A?style=flat-square" alt="TensorPlay Mega"></a>
+    <a href="./LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-23347A?style=flat-square" alt="License: Apache-2.0"></a>
+  </p>
+</div>
+
+---
+
+**megaTrain** 是 **TensorPlay Mega 生态**的通用训练内核：把“怎么训练”（优化器、FSDP、编译、梯度累积、AMP、梯度裁剪、checkpoint/恢复）从“训练什么目标”（预训练 CE、SFT、蒸馏、RL 策略梯度）中清晰解耦。
+
+- `megaTrain` 只依赖 [TensorPlay](https://github.com/bluemoon-o2/TensorPlay)，不知道 rollout、reward、policy version 的存在。
+- [megaRL](https://github.com/ohtensorplay/megarl) 等后训练框架依赖 `megaTrain`，在其上实现 RL 算法与异步控制面。
+- 前向、反向、优化器与 checksum 校验均为完整实现；CPU 上的 tiny 模型仅用于确定性单元测试。
 
 ## 边界
 
 | 层 | 负责 |
 | --- | --- |
-| megaTrain（本仓库） | 优化器、DDP/FSDP/HSDP/TP×DP/ZeRO、compile、AMP、梯度裁剪、microbatch 累积、打包、checkpoint/RNG/恢复、通用 CE/KL 目标 |
-| megaRL | GRPO/PPO/DAPO/蒸馏/DPO 算法实现、陈旧度、奖励、异步控制器、Rust 控制面与权重织物 |
-| TensorPlay | 算子、autograd、设备插件 |
+| **megaTrain**（本仓库） | 优化器、DDP/FSDP/HSDP/TP×DP/ZeRO、compile、AMP、梯度裁剪、microbatch 累积、打包、checkpoint/RNG/恢复、通用 CE/KL 目标 |
+| [megaRL](https://github.com/ohtensorplay/megarl) | GRPO/PPO/DAPO/蒸馏/DPO 算法实现、陈旧度、奖励、异步控制器、Rust 控制面与权重织物 |
+| [MegaInfer](https://github.com/ohtensorplay/megainfer) | 连续批处理、分页与前缀 KV 缓存、量化推理、服务网关 |
+| [TensorPlay](https://github.com/bluemoon-o2/TensorPlay) | 张量运行时、算子、autograd、编译器与多硬件设备插件 |
 
 ## 安装
 
@@ -379,9 +402,38 @@ RTX 5090 单卡，同机交错重复 3 轮、取 step 中位数（共享主机�
 
 提交必须带 `Signed-off-by`（`git commit -s`）：commit-msg 钩子和 `policy.yml` 都会检查。
 
+## 具身智能训练（VLA / World Model）
+
+`megatrain.models.generic_vla` 直接复用 `megainfer.contracts.embodied_modules` 的 SSOT 模块（`GenericVLAForTraining`、`GenericWorldModelForTraining`、`AsymmetricActorCritic`），不引入第三方机器人框架或服务运行时依赖：
+
+- `megatrain.embodied_data` 提供 `EmbodiedSample`、`ActionChunkBatch`、`collate_embodied`（多形态维度填充、二值 `action_mask`、RTC 延迟抖动 `delay_steps`）、`compute_embodiment_norm_stats`、零依赖 `load_embodied_jsonl` 与可选 `pyarrow` Parquet 读取器。
+- `embodiment_stats_manifest_payload` / `verify_embodiment_stats_manifest` 将 `EmbodimentNormStats` 与 SHA-256 摘要写入 checkpoint manifest，保证训练、RL 后训练与部署共享同一物理尺度。
+
+## 新一代 CUA 2.0 训练（GUI Grounding & 多轮桌面/浏览器 SFT）
+
+`megatrain.models.generic_cua` 与 `megatrain.cua_data` 直接复用 `GenericMultimodalLMForTraining` 与 `megainfer.contracts.cua` 的 SSOT 契约，零桌面/浏览器驱动依赖（详见 [`devdocs/cua-training.md`](devdocs/cua-training.md)）：
+
+- `collate_cua_episodes` 构造多轮交错图文序列、严格零梯度的视觉/观测掩码、滑动视觉窗口驱逐（`max_active_frames` + `pin_initial_frame`）与坐标 token 精度加权（`coord_token_weight`），配合 `cua_sft_loss`、`jitter_screen_geometry` 分辨率抖动与零依赖 `load_cua_jsonl`；
+- `cua_coord_spec_manifest_payload` / `verify_cua_coord_spec_manifest` 将 `CoordinateSpaceSpec` SHA-256 摘要锁定进 checkpoint manifest，消除训练、RL 与推理间的坐标漂移。
+
+## 离线可搜索调优与证据锁（`megatrain.search`）
+
+面向 Agent 驱动的离线调优闭环（`kern-train` 范式），`megatrain.search` 仅导入纯标准库 `megainfer.contracts.search`（不依赖推理运行时），将训练配方搜索与生产执行彻底解耦：
+
+- `TrainingRecipeSpace`：声明 `TrainerConfig` 可搜索旋钮并校验合法约束（如 `compile_dynamic` 需开启 `compile_policy`、`zero_optimizer` 与纯 `ep` 互斥等）；
+- `TrainingBlackBoxVerifier`：从同一初始权重快照和固定随机种子运行真实 `BaseTrainer.train_step()`，做有限值、loss/grad 数值对齐、峰值显存上限与 `check_gpu_quiet` 静默 GPU 门禁校验；
+- `TrainingSearchSession`：把每次候选写入防篡改 `trials.jsonl`（自动投影到 `tensorplay-observability` 指标），输出 token 预算化的 `agent_feedback()` 摘要，并通过 `seal_lock()` 封存胜者到 `evidence.lock.json`；
+- `load_locked_trainer_config`：生产训练启动时校验 `evidence.lock.json` 的 SHA-256 摘要与硬件/模型/负载指纹，零在线搜索确定性加载 `TrainerConfig`；
+- CLI：`python -m megatrain.search {inspect-space, summarize-ledger, verify-lock}`。
+
 ## 与 megaRL 集成
 
 见 [`devdocs/megarl-integration.md`](devdocs/megarl-integration.md)。
+
+## 生态链接
+
+- [TensorPlay 官网](https://www.tensorplay.cn/zh-CN/) · [megaTrain 项目页](https://www.tensorplay.cn/zh-CN/projects/megatrain) · [文档](https://www.tensorplay.cn/docs/) · [MegaHub](https://mega.tensorplay.cn/)
+- [TensorPlay](https://github.com/bluemoon-o2/TensorPlay) · [MegaInfer](https://github.com/ohtensorplay/megainfer) · [megaRL](https://github.com/ohtensorplay/megarl) · [ohtensorplay 组织](https://github.com/ohtensorplay)
 
 ## 验证状态
 

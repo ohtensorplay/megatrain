@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="320" viewBox="0 0 1280 320" role="img" aria-label="megaTrain — Training in motion. A general training core by TensorPlay">
+  <title>megaTrain by TensorPlay</title>
+  <rect width="1280" height="320" rx="14" fill="#07131B"/>
+  <rect x="0" y="0" width="8" height="320" fill="#FF995B"/>
+  <defs>
+    <pattern id="mt-grid" width="40" height="40" patternUnits="userSpaceOnUse">
+      <path d="M40 0H0V40" fill="none" stroke="#14313B" stroke-width="1" opacity=".55"/>
+    </pattern>
+  </defs>
+  <rect width="1280" height="320" fill="url(#mt-grid)"/>
+  <!-- Abstract parallel shard & convergence curves on the right -->
+  <g opacity="0.82" fill="none">
+    <path d="M 790 250 C 890 245, 960 205, 1045 145 C 1110 100, 1185 88, 1275 84" stroke="#FF995B" stroke-width="10"/>
+    <path d="M 790 282 C 900 272, 975 232, 1060 174 C 1125 130, 1195 118, 1275 114" stroke="#B4EC62" stroke-width="10"/>
+    <path d="M 790 314 C 910 300, 990 262, 1075 204 C 1140 160, 1205 148, 1275 144" stroke="#18BFD1" stroke-width="10"/>
+  </g>
+  <g opacity="0.55">
+    <rect x="960" y="196" width="10" height="10" rx="2" fill="#FF995B"/>
+    <rect x="1040" y="140" width="12" height="12" rx="3" fill="#B4EC62"/>
+    <rect x="1120" y="102" width="10" height="10" rx="2" fill="#18BFD1"/>
+    <rect x="1080" y="196" width="10" height="10" rx="2" fill="#18BFD1"/>
+    <rect x="1160" y="148" width="12" height="12" rx="3" fill="#B4EC62"/>
+  </g>
+  <!-- Mark -->
+  <g transform="translate(36 46) scale(0.45)" fill="none" stroke-linecap="butt" stroke-linejoin="miter">
+    <path d="M 88 358 L 138 158 L 214 252" stroke="#FF995B" stroke-width="40"/>
+    <path d="M 186 358 L 256 172 L 326 358" stroke="#B4EC62" stroke-width="40"/>
+    <path d="M 298 252 L 374 158 L 424 358" stroke="#18BFD1" stroke-width="40"/>
+    <rect x="238" y="102" width="36" height="36" rx="7" fill="#B4EC62"/>
+  </g>
+  <!-- Wordmark & tagline -->
+  <text x="288" y="156" fill="#F5F8FA" font-family="'IBM Plex Sans', Inter, system-ui, sans-serif" font-size="96" font-weight="700" letter-spacing="-4">megaTrain</text>
+  <text x="293" y="205" fill="#B4EC62" font-family="'IBM Plex Sans', Inter, system-ui, sans-serif" font-size="30" font-weight="600">Training in motion.</text>
+  <text x="295" y="252" fill="#9BACBA" font-family="'IBM Plex Sans', Inter, system-ui, sans-serif" font-size="17" font-weight="600" letter-spacing="2.1">A GENERAL TRAINING CORE BY TENSORPLAY</text>
+  <!-- Ecosystem badge -->
+  <rect x="1007" y="29" width="230" height="35" rx="17.5" fill="#11303A" stroke="#3D666C"/>
+  <text x="1032" y="52" fill="#F5F8FA" font-family="'IBM Plex Sans', Inter, system-ui, sans-serif" font-size="13" font-weight="600" letter-spacing=".8">TENSORPLAY ECOSYSTEM</text>
+</svg>
