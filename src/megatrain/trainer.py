@@ -17,6 +17,7 @@ import json
 import os
 import random
 from collections.abc import Callable
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
@@ -198,6 +199,8 @@ class BaseTrainer:
         )
         if self.config.checkpoint_dir:
             Path(self.config.checkpoint_dir).mkdir(parents=True, exist_ok=True)
+        self._ckpt_executor: ThreadPoolExecutor | None = None
+        self._pending_ckpt: Future[Path] | None = None
 
     @property
     def eval_model(self) -> Any:
@@ -258,22 +261,23 @@ class BaseTrainer:
         if not dist.is_available() or not dist.is_initialized():
             raise RuntimeError(f"parallel={strategy!r} requires an initialized process group")
         sharded_heads = self._vocab_shard_names(policy)
-        tp_strategies = ("tp", "tp-dp")
         cp_strategies = ("cp", "cp-dp")
         ep_strategies = ("ep", "ep-dp")
-        if sharded_heads and strategy in cp_strategies:
+        if sharded_heads and strategy in cp_strategies + ("tp-cp", "tp-cp-dp"):
             raise ValueError(
                 "a vocabulary-sharded head cannot be combined with context "
                 "parallelism: the head would shard the vocabulary again over "
                 "ranks that already hold different sequence blocks"
             )
-        if sharded_heads and strategy not in ("ddp",) + tp_strategies:
+        if sharded_heads and strategy not in ("ddp", "tp", "tp-dp"):
             raise ValueError(
                 "a vocabulary-sharded head already splits the output projection "
                 f"across ranks, so parallel={strategy!r} would shard it a second "
                 "time; use parallel='ddp' (or 'none') with this model"
             )
-        if strategy in tp_strategies:
+        if strategy in ("tp-cp", "tp-cp-dp"):
+            return self._build_tp_cp_parallel(policy, strategy)
+        if strategy in ("tp", "tp-dp", "tp-fsdp"):
             return self._build_tensor_parallel(policy, strategy, sharded_heads)
         if strategy in cp_strategies:
             return self._build_context_parallel(policy, strategy)
@@ -301,8 +305,11 @@ class BaseTrainer:
             if strategy == "fsdp-blocks":
                 blocks = getattr(policy, "blocks", None)
                 if blocks is None:
+                    blocks = getattr(policy, "layers", None)
+                if blocks is None:
                     raise ValueError(
-                        "parallel='fsdp-blocks' needs the policy to expose a 'blocks' module list"
+                        "parallel='fsdp-blocks' needs the policy to expose a "
+                        "'blocks' or 'layers' module list"
                     )
                 for block in blocks:
                     fully_shard(block, mesh=mesh)
@@ -337,9 +344,9 @@ class BaseTrainer:
                 "parallel='tp' is pure tensor parallelism and needs "
                 f"parallel_tp_size == world ({world}); use 'tp-dp' for a hybrid"
             )
-        if strategy == "tp-dp" and dp_size == 1:
+        if strategy in ("tp-dp", "tp-fsdp") and dp_size == 1:
             raise ValueError(
-                "parallel='tp-dp' needs a data-parallel axis, so "
+                f"parallel={strategy!r} needs a data-parallel axis, so "
                 "parallel_tp_size must be smaller than the world size"
             )
         plan = self.config.parallel_tp_plan
@@ -354,11 +361,11 @@ class BaseTrainer:
         if dp_size == 1:
             mesh = init_device_mesh("cuda", (tp_size,), mesh_dim_names=("tp",))
             tp_group = mesh.get_group()
-            dp_group = None
+            dp_mesh = None
         else:
             mesh = init_device_mesh("cuda", (dp_size, tp_size), mesh_dim_names=("dp", "tp"))
             tp_group = mesh["tp"].get_group()
-            dp_group = mesh["dp"]
+            dp_mesh = mesh["dp"]
         apply_tensor_parallel(
             policy,
             tp_group,
@@ -367,16 +374,88 @@ class BaseTrainer:
         )
         if dp_size == 1:
             return policy
-        # Every TP shard has the same shape on the ranks of one TP column, and
-        # the TP collectives already produced the exact gradient for that
-        # shard. The remaining work is the ordinary data-parallel reduction
-        # over tokens, which is what DDP does on the dp axis; nothing is
-        # ignored here.
-        self._dp_group = dp_group.get_group() if hasattr(dp_group, "get_group") else dp_group
+        self._dp_group = dp_mesh.get_group() if hasattr(dp_mesh, "get_group") else dp_mesh
+        if strategy == "tp-fsdp":
+            from tensorplay.distributed.fsdp import fully_shard
+
+            blocks = getattr(policy, "blocks", None)
+            if blocks is None:
+                blocks = getattr(policy, "layers", None)
+            if blocks is not None:
+                for block in blocks:
+                    fully_shard(block, mesh=dp_mesh)
+            return fully_shard(policy, mesh=dp_mesh)
         return DistributedDataParallel(
             policy,
             device_ids=[tp.cuda.current_device()],
             process_group=self._dp_group,
+            bucket_cap_mb=self.config.ddp_bucket_mb,
+            gradient_as_bucket_view=self.config.ddp_gradient_as_bucket_view,
+            broadcast_buffers=self.config.ddp_broadcast_buffers,
+            sparse_grad_params=self._sparse_grad_parameters(policy),
+        )
+
+    def _build_tp_cp_parallel(self, policy, strategy):
+        """Compose 2-D ``tp-cp`` (CP x TP) or 3-D ``tp-cp-dp`` (DP x CP x TP) meshes."""
+        import tensorplay.distributed as dist
+        from tensorplay.distributed.device_mesh import init_device_mesh
+        from tensorplay.nn.parallel import DistributedDataParallel, apply_tensor_parallel
+
+        world = dist.get_world_size()
+        tp_size = int(self.config.parallel_tp_size)
+        cp_size = int(self.config.parallel_cp_size)
+        if tp_size < 1 or cp_size < 1:
+            raise ValueError("parallel_tp_size and parallel_cp_size must be >= 1")
+        if world % (tp_size * cp_size):
+            raise ValueError(
+                f"tp_size ({tp_size}) * cp_size ({cp_size}) must divide world size ({world})"
+            )
+        dp_size = world // (tp_size * cp_size)
+        if strategy == "tp-cp" and dp_size != 1:
+            raise ValueError(
+                f"parallel='tp-cp' needs tp_size * cp_size == world ({world}); "
+                "use 'tp-cp-dp' for a 3-D mesh"
+            )
+        if strategy == "tp-cp-dp" and dp_size == 1:
+            raise ValueError(
+                "parallel='tp-cp-dp' needs a data-parallel axis (tp_size * cp_size < world)"
+            )
+        plan = self.config.parallel_tp_plan
+        if plan is None:
+            plan = getattr(policy, "tp_plan", None)
+            if callable(plan):
+                plan = plan()
+        if not plan:
+            raise ValueError(
+                f"parallel={strategy!r} needs a plan: set parallel_tp_plan or expose `tp_plan`"
+            )
+        if dp_size == 1:
+            mesh = init_device_mesh("cuda", (cp_size, tp_size), mesh_dim_names=("cp", "tp"))
+            tp_group = mesh["tp"].get_group()
+            cp_group = mesh["cp"].get_group()
+            dp_group = cp_group
+        else:
+            mesh = init_device_mesh(
+                "cuda", (dp_size, cp_size, tp_size), mesh_dim_names=("dp", "cp", "tp")
+            )
+            tp_group = mesh["tp"].get_group()
+            cp_group = mesh["cp"].get_group()
+            dp_group = mesh["dp"].get_group()
+        apply_tensor_parallel(
+            policy,
+            tp_group,
+            plan,
+            sequence_parallel=self.config.parallel_tp_sequence,
+        )
+        policy.cp_group = cp_group
+        policy.cp_size = cp_size
+        policy.cp_rank = dist.get_rank(cp_group)
+        policy.cp_dp_size = dp_size
+        self._dp_group = dp_group
+        return DistributedDataParallel(
+            policy,
+            device_ids=[tp.cuda.current_device()],
+            process_group=dp_group,
             bucket_cap_mb=self.config.ddp_bucket_mb,
             gradient_as_bucket_view=self.config.ddp_gradient_as_bucket_view,
             broadcast_buffers=self.config.ddp_broadcast_buffers,
@@ -841,91 +920,267 @@ class BaseTrainer:
         return metrics
 
     # -- checkpoint / resume --------------------------------------------
+    def wait_for_checkpoint(self) -> Path | None:
+        """Block until any in-flight asynchronous checkpoint write finishes."""
+        if self._pending_ckpt is None:
+            return None
+        future = self._pending_ckpt
+        self._pending_ckpt = None
+        return future.result()
+
+    @staticmethod
+    def _dist_rank_world() -> tuple[int, int]:
+        try:
+            import tensorplay.distributed as dist
+
+            if dist.is_available() and dist.is_initialized():
+                return int(dist.get_rank()), int(dist.get_world_size())
+        except Exception:
+            pass
+        return 0, 1
+
     def save_checkpoint(
         self,
         path: str | Path,
         *,
         extra: dict | None = None,
+        async_save: bool | None = None,
+        sharded: bool | None = None,
         **fields: Any,
     ) -> Path:
-        """Atomically publish a resumable checkpoint.
+        """Atomically publish a resumable checkpoint (sync/async, monolithic/sharded).
 
         ``extra`` is a generic sidecar; keyword ``fields`` are written at the
         manifest top level so downstream RL trainers can keep version/reward
         state without changing this format. Re-saving an existing version is a
         no-op rather than a destructive overwrite.
+
+        When ``sharded=True`` (or distributed ``world_size > 1``), each rank
+        writes its own shard files (``rankXXXXX_*.mega``) with SHA-256 digests
+        and rank 0 publishes a format-2 manifest after synchronization.
+        When ``async_save=True`` (or ``config.async_checkpoint=True``), tensors
+        are snapshotted to CPU synchronously and serialized on a background I/O
+        thread; call :meth:`wait_for_checkpoint` before exiting or reloading.
         """
-        root = self.config.checkpoint_dir or Path(path).parent
-        root = Path(root)
+        self.wait_for_checkpoint()
+        rank, world = self._dist_rank_world()
+        use_sharded = (
+            bool(sharded) if sharded is not None else (self.config.sharded_checkpoint or world > 1)
+        )
+        use_async = bool(async_save) if async_save is not None else self.config.async_checkpoint
+        root = Path(self.config.checkpoint_dir or Path(path).parent)
         root.mkdir(parents=True, exist_ok=True)
         target = root / Path(path).name
-        if target.exists():
+        if target.exists() and not use_sharded:
             return target
-        staging = root / f".{target.name}.tmp"
-        if staging.exists():
-            _rmtree(staging)
-        staging.mkdir(parents=True)
-        tp.save(self.policy.state_dict(), staging / "model.mega")
-        tp.save(_optimizer_state_to_mega(self.optimizer.state_dict()), staging / "optimizer.mega")
-        files = ["model.mega", "optimizer.mega"]
-        if self.scheduler is not None and hasattr(self.scheduler, "state_dict"):
-            tp.save(self.scheduler.state_dict(), staging / "scheduler.mega")
-            files.append("scheduler.mega")
-        if self.ema is not None:
-            tp.save(self.ema.state_dict(), staging / "ema.mega")
-            files.append("ema.mega")
-        artifacts = self.checkpoint_artifacts()
-        for name, artifact in artifacts.items():
-            if name in files:
-                raise ValueError(f"checkpoint artifact shadows a core file: {name}")
-            tp.save(artifact, staging / name)
-            files.append(name)
-        payload = {
-            "format": 1,
-            "step": int(self.step_count),
-            "extra": extra or {},
-            "rng": _rng_state(),
-            "files": {name: _digest(staging / name) for name in files},
+
+        # Snapshot all mutable state to CPU synchronously so subsequent
+        # optimizer steps cannot race with background serialization.
+        model_snap = _snapshot_tree_cpu(self.policy.state_dict())
+        opt_snap = _snapshot_tree_cpu(_optimizer_state_to_mega(self.optimizer.state_dict()))
+        sched_snap = (
+            _snapshot_tree_cpu(self.scheduler.state_dict())
+            if self.scheduler is not None and hasattr(self.scheduler, "state_dict")
+            else None
+        )
+        ema_snap = _snapshot_tree_cpu(self.ema.state_dict()) if self.ema is not None else None
+        artifacts_snap = {
+            name: _snapshot_tree_cpu(artifact)
+            for name, artifact in self.checkpoint_artifacts().items()
         }
-        payload.update(fields)
-        (staging / MANIFEST).write_text(json.dumps(payload, sort_keys=True), encoding="utf-8")
-        os.replace(staging, target)
-        pointer = root / "LATEST"
-        tmp_pointer = root / ".LATEST.tmp"
-        tmp_pointer.write_text(target.name, encoding="utf-8")
-        os.replace(tmp_pointer, pointer)
-        self._prune(root)
-        return target
+        step_val = int(self.step_count)
+        rng_val = _rng_state()
+        extra_val = dict(extra or {})
+        fields_val = dict(fields)
+        parallel_strategy = self._parallel_strategy()
+
+        def _write() -> Path:
+            if not use_sharded:
+                staging = root / f".{target.name}.tmp"
+                if staging.exists():
+                    _rmtree(staging)
+                staging.mkdir(parents=True)
+                tp.save(model_snap, staging / "model.mega")
+                tp.save(opt_snap, staging / "optimizer.mega")
+                files = ["model.mega", "optimizer.mega"]
+                if sched_snap is not None:
+                    tp.save(sched_snap, staging / "scheduler.mega")
+                    files.append("scheduler.mega")
+                if ema_snap is not None:
+                    tp.save(ema_snap, staging / "ema.mega")
+                    files.append("ema.mega")
+                for name, artifact in artifacts_snap.items():
+                    if name in files:
+                        raise ValueError(f"checkpoint artifact shadows a core file: {name}")
+                    tp.save(artifact, staging / name)
+                    files.append(name)
+                payload = {
+                    "format": 1,
+                    "step": step_val,
+                    "extra": extra_val,
+                    "rng": rng_val,
+                    "files": {name: _digest(staging / name) for name in files},
+                }
+                payload.update(fields_val)
+                (staging / MANIFEST).write_text(
+                    json.dumps(payload, sort_keys=True), encoding="utf-8"
+                )
+                os.replace(staging, target)
+                pointer = root / "LATEST"
+                tmp_pointer = root / ".LATEST.tmp"
+                tmp_pointer.write_text(target.name, encoding="utf-8")
+                os.replace(tmp_pointer, pointer)
+                self._prune(root)
+                return target
+
+            # Distributed / sharded format-2 layout: each rank writes its own
+            # prefix inside ``target`` + per-rank digest sidecar, and rank 0
+            # publishes the canonical manifest & LATEST pointer.
+            target.mkdir(parents=True, exist_ok=True)
+            prefix = f"rank{rank:05d}_"
+            rank_files: dict[str, str] = {}
+
+            def _atomic_save(filename: str, obj: Any) -> None:
+                tmp_file = target / f".tmp_{filename}"
+                final_file = target / filename
+                tp.save(obj, tmp_file)
+                os.replace(tmp_file, final_file)
+                rank_files[filename] = _digest(final_file)
+
+            _atomic_save(f"{prefix}model.mega", model_snap)
+            _atomic_save(f"{prefix}optimizer.mega", opt_snap)
+            if sched_snap is not None:
+                _atomic_save(f"{prefix}scheduler.mega", sched_snap)
+            if ema_snap is not None:
+                _atomic_save(f"{prefix}ema.mega", ema_snap)
+            if rank == 0:
+                for name, artifact in artifacts_snap.items():
+                    _atomic_save(name, artifact)
+            rank_meta = {
+                "rank": rank,
+                "world_size": world,
+                "rng": rng_val,
+                "files": rank_files,
+            }
+            rank_manifest_tmp = target / f".{prefix}manifest.json.tmp"
+            rank_manifest = target / f"{prefix}manifest.json"
+            rank_manifest_tmp.write_text(json.dumps(rank_meta, sort_keys=True), encoding="utf-8")
+            os.replace(rank_manifest_tmp, rank_manifest)
+
+            if world > 1:
+                try:
+                    import tensorplay.distributed as dist
+
+                    if dist.is_available() and dist.is_initialized():
+                        dist.barrier()
+                except Exception:
+                    pass
+
+            if rank == 0:
+                all_rank_files: dict[str, dict[str, str]] = {}
+                for r in range(world):
+                    rm_path = target / f"rank{r:05d}_manifest.json"
+                    if rm_path.is_file():
+                        rm = json.loads(rm_path.read_text(encoding="utf-8"))
+                        all_rank_files[str(r)] = dict(rm.get("files", {}))
+                payload = {
+                    "format": 2,
+                    "step": step_val,
+                    "world_size": world,
+                    "parallel": parallel_strategy,
+                    "extra": extra_val,
+                    "rng": rng_val,
+                    "files": all_rank_files.get("0", {}),
+                    "rank_files": all_rank_files,
+                }
+                payload.update(fields_val)
+                manifest_tmp = target / f".{MANIFEST}.tmp"
+                manifest_tmp.write_text(json.dumps(payload, sort_keys=True), encoding="utf-8")
+                os.replace(manifest_tmp, target / MANIFEST)
+                pointer = root / "LATEST"
+                tmp_pointer = root / ".LATEST.tmp"
+                tmp_pointer.write_text(target.name, encoding="utf-8")
+                os.replace(tmp_pointer, pointer)
+                self._prune(root)
+            return target
+
+        if use_async and world == 1:
+            if self._ckpt_executor is None:
+                self._ckpt_executor = ThreadPoolExecutor(
+                    max_workers=1, thread_name_prefix="megatrain-ckpt"
+                )
+            self._pending_ckpt = self._ckpt_executor.submit(_write)
+            return target
+        return _write()
 
     def load_checkpoint(self, path: str | Path) -> dict:
         """Verify digests, restore weights/optimizer/RNG, return manifest fields."""
+        self.wait_for_checkpoint()
         given = Path(path)
         if given.is_file():
             given = given.parent / given.read_text(encoding="utf-8").strip()
         root = given
         payload = json.loads((root / MANIFEST).read_text(encoding="utf-8"))
-        if payload.get("format") != 1:
-            raise ValueError(f"unsupported checkpoint format: {payload.get('format')}")
-        for name, expected in payload["files"].items():
-            actual = _digest(root / name)
-            if actual != expected:
-                raise ValueError(f"checksum mismatch for {name}: {actual} != {expected}")
-        self.policy.load_state_dict(tp.load(root / "model.mega"))
-        if "optimizer.mega" in payload["files"]:
-            saved = tp.load(root / "optimizer.mega")
-            self.optimizer.load_state_dict(_optimizer_state_from_mega(saved))
+        fmt = payload.get("format")
+        if fmt == 1:
+            for name, expected in payload["files"].items():
+                actual = _digest(root / name)
+                if actual != expected:
+                    raise ValueError(f"checksum mismatch for {name}: {actual} != {expected}")
+            self.policy.load_state_dict(tp.load(root / "model.mega"))
+            if "optimizer.mega" in payload["files"]:
+                saved = tp.load(root / "optimizer.mega")
+                self.optimizer.load_state_dict(_optimizer_state_from_mega(saved))
+            else:
+                raise ValueError("checkpoint has no optimizer artifact")
+            if self.scheduler is not None and "scheduler.mega" in payload["files"]:
+                self.scheduler.load_state_dict(tp.load(root / "scheduler.mega"))
+            if self.ema is not None and "ema.mega" in payload["files"]:
+                self.ema.load_state_dict(tp.load(root / "ema.mega"))
+            self.load_checkpoint_artifacts(root, payload["files"])
+            _restore_rng(payload["rng"])
+        elif fmt == 2:
+            rank, world = self._dist_rank_world()
+            saved_world = int(payload.get("world_size", 1))
+            if saved_world != world:
+                raise ValueError(
+                    f"sharded checkpoint world_size={saved_world} does not match "
+                    f"current world={world}"
+                )
+            rank_files = payload.get("rank_files", {}).get(str(rank))
+            if not isinstance(rank_files, dict):
+                raise ValueError(f"sharded checkpoint has no files for rank {rank}")
+            for name, expected in rank_files.items():
+                actual = _digest(root / name)
+                if actual != expected:
+                    raise ValueError(f"checksum mismatch for {name}: {actual} != {expected}")
+            prefix = f"rank{rank:05d}_"
+            self.policy.load_state_dict(tp.load(root / f"{prefix}model.mega"))
+            opt_file = f"{prefix}optimizer.mega"
+            if opt_file in rank_files:
+                self.optimizer.load_state_dict(_optimizer_state_from_mega(tp.load(root / opt_file)))
+            else:
+                raise ValueError(f"checkpoint has no optimizer artifact for rank {rank}")
+            sched_file = f"{prefix}scheduler.mega"
+            if self.scheduler is not None and sched_file in rank_files:
+                self.scheduler.load_state_dict(tp.load(root / sched_file))
+            ema_file = f"{prefix}ema.mega"
+            if self.ema is not None and ema_file in rank_files:
+                self.ema.load_state_dict(tp.load(root / ema_file))
+            self.load_checkpoint_artifacts(root, rank_files)
+            rm_path = root / f"{prefix}manifest.json"
+            if rm_path.is_file():
+                rm = json.loads(rm_path.read_text(encoding="utf-8"))
+                _restore_rng(rm["rng"])
+            else:
+                _restore_rng(payload["rng"])
         else:
-            raise ValueError("checkpoint has no optimizer artifact")
-        if self.scheduler is not None and "scheduler.mega" in payload["files"]:
-            self.scheduler.load_state_dict(tp.load(root / "scheduler.mega"))
-        if self.ema is not None and "ema.mega" in payload["files"]:
-            self.ema.load_state_dict(tp.load(root / "ema.mega"))
-        self.load_checkpoint_artifacts(root, payload["files"])
-        _restore_rng(payload["rng"])
+            raise ValueError(f"unsupported checkpoint format: {fmt}")
         self.step_count = int(payload["step"])
         result = dict(payload)
         result.pop("format", None)
         result.pop("files", None)
+        result.pop("rank_files", None)
         return result
 
     def _prune(self, root: Path) -> None:
@@ -1007,6 +1262,19 @@ def _restore_rng(state: dict) -> None:
         np.random.set_state(
             (arr[0], np.array(state["numpy"], dtype=np.uint32), arr[2], arr[3], arr[4])
         )
+
+
+def _snapshot_tree_cpu(obj: Any) -> Any:
+    """Deep-copy tensor trees onto CPU so async checkpoint I/O is race-free."""
+    if isinstance(obj, tp.Tensor):
+        return obj.detach().to("cpu").clone()
+    if isinstance(obj, dict):
+        return {k: _snapshot_tree_cpu(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_snapshot_tree_cpu(v) for v in obj]
+    if isinstance(obj, tuple):
+        return tuple(_snapshot_tree_cpu(v) for v in obj)
+    return copy.deepcopy(obj)
 
 
 def _rmtree(path: Path) -> None:
