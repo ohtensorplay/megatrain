@@ -183,6 +183,12 @@ class TrainerConfig:
     seed: int | None = None
     """When set, seed Python/TensorPlay/numpy RNGs in __init__."""
 
+    ema_decay: float | None = None
+    """When set (e.g. ``0.999``), maintain an EMA shadow copy via ``tp.optim.swa_utils``
+    and persist it inside SHA-256 verified MEGA checkpoints."""
+    ema_warmup_steps: int = 0
+    """Number of initial optimizer steps where EMA tracks live weights directly."""
+
     checkpoint_dir: str | None = None
     max_checkpoints: int = 3
 

@@ -23,6 +23,7 @@ from typing import Any
 
 import tensorplay as tp
 
+from .adapters import AuxModuleSpec, BatchAdapter, DictBatchAdapter, EMAHelper, prepare_aux_module
 from .batch import TrainBatch, pack_samples, slice_batch
 from .config import TrainerConfig
 from .losses import TensorBatch, sft_loss
@@ -95,6 +96,9 @@ class BaseTrainer:
         teacher_model: Any | None = None,
         teacher_fn: Callable[[Any, Any], Any] | None = None,
         scheduler: Any | None = None,
+        batch_adapter: BatchAdapter | None = None,
+        prepare_batch: Callable[[Any, dict[str, Any]], Any] | None = None,
+        aux_models: dict[str, AuxModuleSpec | Any] | None = None,
     ) -> None:
         self.config = config or TrainerConfig()
         if self.config.gradient_accumulation_steps < 1:
@@ -121,13 +125,20 @@ class BaseTrainer:
         self._expert_parallel_shards = None
         # Forward hooks receive the full TensorBatch so packed/varlen models can
         # use attention_mask, position_ids and cu_seqlens, not just input_ids.
+        self._custom_forward_fn = forward_fn is not None
         self.forward_fn = forward_fn or (lambda model, batch: model(batch.input_ids))
         self.teacher_model = teacher_model
         self.teacher_fn = teacher_fn or (lambda model, batch: model(batch.input_ids))
         self.scheduler = scheduler
+        self.batch_adapter = batch_adapter
+        self.prepare_batch = prepare_batch
         self._device_type = (
             "cuda" if str(self.config.device).startswith("cuda") else str(self.config.device)
         )
+        self.aux_models: dict[str, Any] = {
+            name: prepare_aux_module(spec, self.config.device)
+            for name, spec in (aux_models or {}).items()
+        }
         # Parallelism can replace parameter objects (tensor parallelism splits
         # a weight into rank-local shards), so it is applied before the
         # optimizer captures the parameter list.
@@ -161,14 +172,37 @@ class BaseTrainer:
         self._scaler_enabled = self._amp_enabled and self.config.amp_dtype == "float16"
         self.scaler = tp.amp.GradScaler(self._device_type, enabled=self._scaler_enabled)
         self._compiled: Callable | None = None
+        self._compiled_policy: Any | None = None
         if self.config.compile_policy:
-            self._compiled = tp.compile(
-                self._policy_logits,
-                dynamic=self.config.compile_dynamic,
-                mode="reduce-overhead",
+            if self._custom_forward_fn or self.batch_adapter is not None:
+                self._compiled_policy = tp.compile(
+                    self.policy,
+                    dynamic=self.config.compile_dynamic,
+                    mode="reduce-overhead",
+                )
+            else:
+                self._compiled = tp.compile(
+                    self._policy_logits,
+                    dynamic=self.config.compile_dynamic,
+                    mode="reduce-overhead",
+                )
+        self.ema: EMAHelper | None = (
+            EMAHelper(
+                self.policy,
+                decay=self.config.ema_decay,
+                warmup_steps=self.config.ema_warmup_steps,
+                device=self.config.device,
             )
+            if self.config.ema_decay is not None
+            else None
+        )
         if self.config.checkpoint_dir:
             Path(self.config.checkpoint_dir).mkdir(parents=True, exist_ok=True)
+
+    @property
+    def eval_model(self) -> Any:
+        """EMA shadow model when ``ema_decay`` is configured, otherwise ``policy``."""
+        return self.ema.module if self.ema is not None else self.policy
 
     # -- parallelism -----------------------------------------------------
     def _parallel_strategy(self) -> str:
@@ -557,8 +591,9 @@ class BaseTrainer:
         """Backward-compatible call: logits from raw input ids."""
         return self.policy(input_ids)
 
-    def _forward(self, tensors: TensorBatch) -> Any:
-        return self.forward_fn(self.policy, tensors)
+    def _forward(self, tensors: Any) -> Any:
+        model = self._compiled_policy if self._compiled_policy is not None else self.policy
+        return self.forward_fn(model, tensors)
 
     @staticmethod
     def _logprobs(logits: Any, input_ids: Any) -> Any:
@@ -605,6 +640,21 @@ class BaseTrainer:
         """
         cfg = self.config
         device = cfg.device
+        adapter = self.batch_adapter
+        if adapter is None and isinstance(batch, dict):
+            adapter = DictBatchAdapter()
+
+        # Generic modality-agnostic path (vision / diffusion / multimodal dicts)
+        if adapter is not None:
+            return self._train_step_adapted(
+                batch,
+                adapter=adapter,
+                loss_fn=loss_fn,
+                loss_kwargs=loss_kwargs,
+                aux=aux,
+                dry_run=dry_run,
+            )
+
         # Zero-copy path: a data plane can hand us device tensors directly,
         # avoiding a host-side rebuild of every batch on every step.
         tensor_input = hasattr(batch, "input_ids") and hasattr(
@@ -689,6 +739,96 @@ class BaseTrainer:
                 self.optimizer.step()
             if self.scheduler is not None:
                 self.scheduler.step()
+            if self.ema is not None:
+                self.ema.update(self.policy)
+            self.optimizer.zero_grad(set_to_none=True)
+            self.step_count += 1
+        metrics = {f"train/{key}": value for key, value in diag_accum.items()}
+        metrics["train/loss"] = loss_sum
+        metrics["train/step"] = float(self.step_count)
+        if grad_norm is not None:
+            metrics["train/grad_norm"] = float(grad_norm.flatten()[0])
+        if self._scaler_enabled:
+            metrics["train/scale"] = float(self.scaler.get_scale())
+        return metrics
+
+    def _train_step_adapted(
+        self,
+        batch: Any,
+        *,
+        adapter: BatchAdapter,
+        loss_fn: Callable,
+        loss_kwargs: dict[str, Any] | None = None,
+        aux: dict[str, Any] | None = None,
+        dry_run: bool = False,
+    ) -> dict:
+        """Modality-agnostic optimizer step driven by a :class:`BatchAdapter`."""
+
+        cfg = self.config
+        device = cfg.device
+        batch_size = adapter.batch_size(batch)
+        n = min(cfg.gradient_accumulation_steps, max(batch_size, 1))
+        size = (batch_size + n - 1) // n
+        spans = [(start, min(start + size, batch_size)) for start in range(0, batch_size, size)]
+        raw_micros = [adapter.slice(batch, s, e) for s, e in spans]
+        prepared_micros: list[Any] = []
+        micro_weights: list[float] = []
+        for micro in raw_micros:
+            dev_micro = adapter.to_device(micro, device)
+            if self.prepare_batch is not None:
+                dev_micro = self.prepare_batch(dev_micro, self.aux_models)
+            prepared_micros.append(dev_micro)
+            micro_weights.append(adapter.loss_weight(dev_micro))
+        total_weight = max(sum(micro_weights), 1e-12)
+
+        kwargs = dict(loss_kwargs or {})
+        extra = dict(aux or {})
+        self.optimizer.zero_grad(set_to_none=True)
+        loss_sum = 0.0
+        diag_accum: dict[str, float] = {}
+        for index, ((start, stop), micro, mw) in enumerate(
+            zip(spans, prepared_micros, micro_weights, strict=True)
+        ):
+            with tp.amp.autocast(
+                self._device_type, dtype=self._amp_dtype, enabled=self._amp_enabled
+            ):
+                output = self._forward(micro)
+            fn_kwargs = dict(kwargs)
+            for key, value in extra.items():
+                shape = getattr(value, "shape", None)
+                fn_kwargs[key] = (
+                    value[start:stop]
+                    if shape is not None and len(shape) > 0 and int(shape[0]) == batch_size
+                    else value
+                )
+            accumulation_cm = self._no_sync() if index < len(spans) - 1 else nullcontext()
+            weight = mw / total_weight
+            with accumulation_cm:
+                loss, diag = loss_fn(output, micro, **fn_kwargs)
+                weighted = loss * weight
+                (self.scaler.scale(weighted) if self._scaler_enabled else weighted).backward()
+            loss_sum += _as_float(loss) * weight
+            for key, value in diag.items():
+                diag_accum[key] = diag_accum.get(key, 0.0) + _as_float(value) * weight
+
+        if self._scaler_enabled:
+            self.scaler.unscale_(self.optimizer)
+        grad_norm = None
+        if cfg.max_grad_norm is not None:
+            grad_norm = tp.nn.utils.clip_grad_norm_(
+                [param for group in self.optimizer.param_groups for param in group["params"]],
+                cfg.max_grad_norm,
+            )
+        if not dry_run:
+            if self._scaler_enabled:
+                self.scaler.step(self.optimizer)
+                self.scaler.update()
+            else:
+                self.optimizer.step()
+            if self.scheduler is not None:
+                self.scheduler.step()
+            if self.ema is not None:
+                self.ema.update(self.policy)
             self.optimizer.zero_grad(set_to_none=True)
             self.step_count += 1
         metrics = {f"train/{key}": value for key, value in diag_accum.items()}
@@ -731,6 +871,9 @@ class BaseTrainer:
         if self.scheduler is not None and hasattr(self.scheduler, "state_dict"):
             tp.save(self.scheduler.state_dict(), staging / "scheduler.mega")
             files.append("scheduler.mega")
+        if self.ema is not None:
+            tp.save(self.ema.state_dict(), staging / "ema.mega")
+            files.append("ema.mega")
         artifacts = self.checkpoint_artifacts()
         for name, artifact in artifacts.items():
             if name in files:
@@ -775,6 +918,8 @@ class BaseTrainer:
             raise ValueError("checkpoint has no optimizer artifact")
         if self.scheduler is not None and "scheduler.mega" in payload["files"]:
             self.scheduler.load_state_dict(tp.load(root / "scheduler.mega"))
+        if self.ema is not None and "ema.mega" in payload["files"]:
+            self.ema.load_state_dict(tp.load(root / "ema.mega"))
         self.load_checkpoint_artifacts(root, payload["files"])
         _restore_rng(payload["rng"])
         self.step_count = int(payload["step"])

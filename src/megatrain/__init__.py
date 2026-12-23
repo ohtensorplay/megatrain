@@ -8,6 +8,7 @@ not know about rollouts, rewards, policy versions or RL algorithms: those live
 in the RL layer that depends on this package (e.g. megaRL).
 """
 
+from .adapters import AuxModuleSpec, BatchAdapter, DictBatchAdapter, EMAHelper
 from .batch import TrainBatch, TrainSample, collate, pack_samples, slice_batch
 from .config import TrainerConfig
 from .kl import KL_ESTIMATORS, approx_kl
@@ -21,11 +22,24 @@ from .losses import (
 )
 from .moe import ExpertMLP, MoE, expert_sharded_parameter_names
 from .pipeline import PipelineRunner
+from .search import (
+    TrainingBlackBoxVerifier,
+    TrainingRecipeSpace,
+    TrainingSearchSession,
+    check_gpu_quiet,
+    compute_model_digest,
+    detect_hardware_target,
+    load_locked_trainer_config,
+)
 from .stateless_adam import StatelessAdam
 from .trainer import BaseTrainer
 
 __all__ = [
+    "AuxModuleSpec",
     "BaseTrainer",
+    "BatchAdapter",
+    "DictBatchAdapter",
+    "EMAHelper",
     "ExpertMLP",
     "KL_ESTIMATORS",
     "LOSS_TYPES",
@@ -36,9 +50,16 @@ __all__ = [
     "TrainBatch",
     "TrainSample",
     "TrainerConfig",
+    "TrainingBlackBoxVerifier",
+    "TrainingRecipeSpace",
+    "TrainingSearchSession",
     "approx_kl",
+    "check_gpu_quiet",
     "collate",
+    "compute_model_digest",
+    "detect_hardware_target",
     "expert_sharded_parameter_names",
+    "load_locked_trainer_config",
     "pack_samples",
     "sft_loss",
     "sft_loss_vocab_parallel",
