@@ -9,6 +9,12 @@ import tensorplay.nn.functional as F
 from megatrain import TrainSample, collate
 from megatrain.losses import TensorBatch, sft_loss_vocab_parallel
 
+if not hasattr(tp.nn.parallel, "VocabParallelHead"):
+    pytest.skip(
+        "tensorplay.nn.parallel.VocabParallelHead not in installed wheel",
+        allow_module_level=True,
+    )
+
 B, S, VOCAB, HIDDEN = 2, 8, 32, 16
 
 

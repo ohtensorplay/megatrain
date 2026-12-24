@@ -111,6 +111,10 @@ def test_composable_tp_fsdp_and_3d_tp_cp_dp_mesh_wiring(monkeypatch) -> None:
     import tensorplay.distributed.fsdp as fsdp_mod
     import tensorplay.nn.parallel as par
 
+    for attr in ("apply_tensor_parallel", "DistributedDataParallel"):
+        if not hasattr(par, attr):
+            pytest.skip(f"tensorplay.nn.parallel.{attr} not in installed wheel")
+
     class _FakeSubMesh:
         def __init__(self, name: str) -> None:
             self.name = name

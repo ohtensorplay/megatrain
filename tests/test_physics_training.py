@@ -90,6 +90,8 @@ def test_physics_data_collation_norm_and_jsonl(tmp_path: Path):
 
 
 def test_base_trainer_physics_operator_step_and_checkpoint(tmp_path: Path):
+    if not hasattr(tp.nn.functional, "physics_attention"):
+        pytest.skip("tensorplay.nn.functional.physics_attention not in installed wheel")
     tp.manual_seed(123)
     samples = _make_samples()
     stats = compute_physics_norm_stats(samples, domain_id="cfd_airfoil")
