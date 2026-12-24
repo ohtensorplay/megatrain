@@ -272,6 +272,7 @@ class BaseTrainer:
             raise RuntimeError(f"parallel={strategy!r} requires an initialized process group")
         sharded_heads = self._vocab_shard_names(policy)
         cp_strategies = ("cp", "cp-dp")
+        domain_strategies = ("domain", "domain-dp")
         ep_strategies = ("ep", "ep-dp")
         if sharded_heads and strategy in cp_strategies + ("tp-cp", "tp-cp-dp"):
             raise ValueError(
@@ -291,6 +292,8 @@ class BaseTrainer:
             return self._build_tensor_parallel(policy, strategy, sharded_heads)
         if strategy in cp_strategies:
             return self._build_context_parallel(policy, strategy)
+        if strategy in domain_strategies:
+            return self._build_domain_parallel(policy, strategy)
         if strategy in ep_strategies:
             return self._build_expert_parallel(policy, strategy)
         if strategy == "ddp":
@@ -518,6 +521,55 @@ class BaseTrainer:
         return DistributedDataParallel(
             policy,
             device_ids=[tp.cuda.current_device()],
+            bucket_cap_mb=self.config.ddp_bucket_mb,
+            gradient_as_bucket_view=self.config.ddp_gradient_as_bucket_view,
+            broadcast_buffers=self.config.ddp_broadcast_buffers,
+            sparse_grad_params=self._sparse_grad_parameters(policy),
+        )
+
+    def _build_domain_parallel(self, policy, strategy):
+        """Assign the spatial domain-parallel group, then reduce over the world."""
+        import tensorplay.distributed as dist
+        from tensorplay.distributed.device_mesh import init_device_mesh
+        from tensorplay.nn.parallel import DistributedDataParallel
+
+        world = dist.get_world_size()
+        domain_size = int(self.config.parallel_domain_size)
+        if domain_size < 1:
+            raise ValueError("parallel_domain_size must be >= 1")
+        if world % domain_size:
+            raise ValueError(
+                f"parallel_domain_size {domain_size} must divide the world size {world}"
+            )
+        dp_size = world // domain_size
+        if strategy == "domain" and dp_size != 1:
+            raise ValueError(
+                "parallel='domain' is pure spatial domain parallelism and needs "
+                f"parallel_domain_size == world ({world}); use 'domain-dp' for a hybrid"
+            )
+        if strategy == "domain-dp" and dp_size == 1:
+            raise ValueError(
+                "parallel='domain-dp' needs a data-parallel axis, so "
+                "parallel_domain_size must be smaller than the world size"
+            )
+        device_type = "cuda" if self._device_type == "cuda" else "cpu"
+        if dp_size == 1:
+            mesh = init_device_mesh(device_type, (domain_size,), mesh_dim_names=("domain",))
+            domain_group = mesh.get_group()
+        else:
+            mesh = init_device_mesh(
+                device_type, (dp_size, domain_size), mesh_dim_names=("dp", "domain")
+            )
+            domain_group = mesh["domain"].get_group()
+        policy.domain_group = domain_group
+        policy.domain_size = domain_size
+        policy.domain_rank = dist.get_rank(domain_group)
+        policy.domain_dp_size = dp_size
+        self._dp_group = None
+        device_ids = [tp.cuda.current_device()] if self._device_type == "cuda" else None
+        return DistributedDataParallel(
+            policy,
+            device_ids=device_ids,
             bucket_cap_mb=self.config.ddp_bucket_mb,
             gradient_as_bucket_view=self.config.ddp_gradient_as_bucket_view,
             broadcast_buffers=self.config.ddp_broadcast_buffers,
