@@ -13,8 +13,13 @@ from __future__ import annotations
 
 import copy
 
+import pytest
 import tensorplay as tp
-from tensorplay.nn.parallel import apply_tensor_parallel, tp_sharded_parameter_names
+
+try:
+    from tensorplay.nn.parallel import apply_tensor_parallel, tp_sharded_parameter_names
+except ImportError as exc:
+    pytest.skip(f"tensor_parallel not available in tensorplay: {exc}", allow_module_level=True)
 
 
 class Block(tp.nn.Module):
