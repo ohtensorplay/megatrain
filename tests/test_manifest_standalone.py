@@ -293,8 +293,15 @@ def test_minicpm4_and_qlora_cpu_work_without_megainfer(tmp_path: Path) -> None:
 def test_subprocess_confirms_ssot_and_zero_serving_runtime_import(tmp_path: Path) -> None:
     pkg = _write_minimal_manifest_package(tmp_path / "isolated_pkg")
     megatrain_src = Path(__file__).resolve().parents[1] / "src"
-    megainfer_src = Path(__file__).resolve().parents[2] / "megaInfer" / "src"
-    tensorplay_root = Path(__file__).resolve().parents[2] / "tensorplay-main"
+    sibling_root = Path(__file__).resolve().parents[2]
+    megainfer_candidates = (
+        sibling_root / "megaInfer" / "src",
+        sibling_root / "megainfer" / "src",
+    )
+    megainfer_src = next(
+        (path for path in megainfer_candidates if path.is_dir()), megainfer_candidates[0]
+    )
+    tensorplay_root = sibling_root / "tensorplay-main"
     env = dict(os.environ)
     env["PYTHONPATH"] = os.pathsep.join(
         (str(tensorplay_root), str(megainfer_src), str(megatrain_src))

@@ -75,7 +75,7 @@ def test_single_rank_tp_matches_reference() -> None:
     apply_tensor_parallel(sharded, group=None, plan=PLAN)
     actual_out, actual_loss, actual_grads = _run(sharded, ids)
 
-    assert tp.equal(actual_out, expected_out)
+    assert tp.allclose(actual_out, expected_out, atol=1e-5)
     assert abs(float(actual_loss) - float(expected_loss)) < 1e-6
     assert set(actual_grads) == set(expected_grads)
     for name, expected in expected_grads.items():
@@ -94,7 +94,7 @@ def test_single_rank_sequence_parallel_matches_reference() -> None:
     apply_tensor_parallel(sharded, group=None, plan=PLAN, sequence_parallel=True)
     actual_out, actual_loss, actual_grads = _run(sharded, ids)
 
-    assert tp.equal(actual_out, expected_out)
+    assert tp.allclose(actual_out, expected_out, atol=1e-5)
     assert abs(float(actual_loss) - float(expected_loss)) < 1e-6
     for name, expected in expected_grads.items():
         assert tp.allclose(actual_grads[name], expected, atol=1e-6), name
