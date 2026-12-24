@@ -41,18 +41,42 @@ jobs:
       fail-fast: false
       matrix:
         python-version: ["3.12", "3.13"]
+    env:
+      PIP_EXTRA_INDEX_URL: ${{ vars.PIP_EXTRA_INDEX_URL || secrets.PIP_EXTRA_INDEX_URL || 'https://download.tensorplay.cn/simple' }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          path: megatrain
+      - uses: actions/checkout@v4
+        with:
+          repository: ohtensorplay/megainfer
+          path: megainfer
+      - uses: actions/checkout@v4
+        with:
+          repository: ohtensorplay/tensorplay-observability
+          path: tensorplay-observability
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
       - name: Install
         run: |
           python -m pip install --upgrade pip
-          # Use the CPU wheel from PyPI: the project index advertises a nightly
-          # whose release asset 404s and CUDA wheels need runtime libraries a
-          # CPU runner does not have. The project dependency range is unchanged.
-          python -m pip install -e ".[test]" "tensorplay==1.3.0"
+          spec="$(python - <<'EOF'
+          import os, re, sys, urllib.request
+          tag = f"cp{sys.version_info.major}{sys.version_info.minor}"
+          index = os.environ["PIP_EXTRA_INDEX_URL"].rstrip("/") + "/tensorplay/"
+          try:
+              html = urllib.request.urlopen(index, timeout=30).read().decode("utf-8", "ignore")
+              vers = sorted(set(re.findall(rf"tensorplay-(1\.\d+\.0\.dev\d+)\+cpu-{tag}-{tag}-manylinux", html.replace("%2B", "+"))))
+              print(f"tensorplay=={vers[-1]}+cpu" if vers else "tensorplay==1.3.0")
+          except Exception:
+              print("tensorplay==1.3.0")
+          EOF
+          )"
+          echo "Installing TensorPlay spec: $spec"
+          python -m pip install --pre "$spec"
+          python -m pip install -e ./tensorplay-observability
+          python -m pip install -e "./megatrain[test]"
       # CI installs the published stack, which does not carry the local
       # fused-CE patch (devdocs/performance.md §4.6). The kernel-only
       # tests skip in that
@@ -65,6 +89,9 @@ jobs:
           print(f"local fused-CE patch present: {present}")
           EOF
       - name: Test
+        working-directory: megatrain
+        env:
+          PYTHONPATH: ${{ github.workspace }}/megainfer/src
         run: python -m pytest tests -q -ra
 
   package:
