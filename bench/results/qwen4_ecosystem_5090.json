@@ -1,0 +1,145 @@
+{
+  "metadata": {
+    "date": "2026-12-24",
+    "hardware": "2x NVIDIA GeForce RTX 5090 (Blackwell sm_120, 32 GiB each, PCIe/SHM intra-node, no NVLink P2P)",
+    "software": {
+      "cuda": "12.8",
+      "nccl": "2.29.7",
+      "tensorplay": "tensorplay-main@e9fca95d (LIFO CUDA allocator, C++ DDPReducer + ncclAvg, F.grouped_mm + Triton grad_w)",
+      "pytorch_baseline": "2.6.0a0+ecf3bae40a.nv25.01"
+    },
+    "note": "All numbers measured directly on live 2x RTX 5090. PyTorch baseline serves as tensor/kernel/distributed reference; head-to-head production serving/RL comparison against vLLM and veRL is tracked separately."
+  },
+  "qwen4_training_512_fp32": {
+    "geometry": {
+      "model": "Qwen4ForCausalLM (4 layers: 3x GatedDeltaNet + 1x QwenSparseAttention, 4 hyper-connection streams, 256 routed experts top-8 + 1 shared expert)",
+      "hidden_size": 512,
+      "moe_intermediate_size": 128,
+      "heads": "8Q / 2KV (head_dim=128), 8K / 16V GDN",
+      "batch_x_seq": "4 x 256 (1024 tokens/rank/step)",
+      "dtype": "float32",
+      "parameters_total": 220199648,
+      "ep2_numerics_check": "PASS (65/65 gradients < 3e-4 vs dense reference)"
+    },
+    "runs": [
+      {
+        "mode": "1-GPU (none)",
+        "old_megatrain_ms": 610.77,
+        "pytorch_packed_ms": 614.05,
+        "tensorplay_unpacked_grouped_ms": 101.93,
+        "tensorplay_packed_grouped_ms": 35.50,
+        "tensorplay_packed_tok_s": 28848.5,
+        "speedup_vs_old": 17.20,
+        "speedup_vs_pytorch": 17.30,
+        "peak_mib": 4888.0,
+        "loss_first": 4.8773,
+        "loss_last": 3.0720
+      },
+      {
+        "mode": "2-GPU DDP (global 2048 tok/step)",
+        "old_megatrain_ms": 638.44,
+        "pytorch_packed_ms": 631.48,
+        "tensorplay_unpacked_grouped_ms": 116.44,
+        "tensorplay_packed_grouped_ms": 50.42,
+        "tensorplay_packed_global_tok_s": 40619.2,
+        "speedup_vs_old": 12.66,
+        "speedup_vs_pytorch": 12.52,
+        "peak_mib": 5779.7,
+        "loss_first": 4.2570,
+        "loss_last": 2.9893
+      },
+      {
+        "mode": "2-GPU EP (128 experts/rank, 119.5M params/rank)",
+        "old_megatrain_ms": 324.10,
+        "pytorch_packed_ms": 186.77,
+        "tensorplay_unpacked_grouped_ms": 66.64,
+        "tensorplay_packed_grouped_ms": 34.66,
+        "tensorplay_packed_tok_s": 29547.2,
+        "speedup_vs_old": 9.35,
+        "speedup_vs_pytorch": 5.39,
+        "peak_mib": 3646.3,
+        "loss_first": 4.8772,
+        "loss_last": 3.0727
+      }
+    ]
+  },
+  "qwen4_training_full_width_35b_a3b_bf16": {
+    "geometry": {
+      "model": "Qwen4-35B-A3B exact layer geometry (1 full 3:1 hybrid block = 4 layers)",
+      "hidden_size": 2048,
+      "num_experts": 256,
+      "top_k": 8,
+      "moe_intermediate_size": 512,
+      "heads": "16Q / 2KV (head_dim=256), 16K / 32V GDN (head_dim=128), hc_count=4",
+      "batch_x_seq": "4 x 256 (1024 tokens/step)",
+      "dtype": "bfloat16",
+      "parameters_per_rank_ep2": 1813316672
+    },
+    "pytorch_1gpu": "OOM (>31.4 GiB)",
+    "pytorch_2gpu_ep": {
+      "step_ms": 1163.81,
+      "tokens_per_second": 879.9,
+      "peak_mib": 17276.0
+    },
+    "tensorplay_2gpu_ep_packed_grouped": {
+      "step_ms": 99.61,
+      "tokens_per_second": 10279.8,
+      "peak_mib": 20369.8,
+      "loss_first": 5.625,
+      "loss_last": 2.750,
+      "speedup_vs_pytorch": 11.68
+    }
+  },
+  "qwen4_rl_disaggregated_2gpu_grpo": {
+    "topology": "2x RTX 5090 Disaggregated RL (GPU 0 = GRPO Policy+Ref Trainer, GPU 1 = Rollout Worker)",
+    "model": "Qwen4-MoE (4L 3GDN+1QSA, 256E top-8, hc=4, H=512, 220M BF16, 440.4 MB weights)",
+    "workload": "4 prompts x G=4 group trajectories = 16 trajectories x 128 tokens (2048 tok/step), clipped GRPO + KL + AdamW + coalesced NCCL GPU weight sync",
+    "tensorplay_megarl_megatrain": {
+      "rollout_ms": 8.46,
+      "grpo_train_ms": 43.16,
+      "weight_sync_ms": 9.26,
+      "weight_sync_gbps": 47.58,
+      "weight_sync_max_diff": 0.0,
+      "total_rl_step_ms": 60.90,
+      "rl_tokens_per_sec": 33627.3,
+      "peak_mib_trainer": 4413.6
+    },
+    "pytorch_2_6_baseline": {
+      "rollout_ms": 45.70,
+      "grpo_train_ms": 346.32,
+      "weight_sync_ms": 9.45,
+      "weight_sync_gbps": 46.54,
+      "total_rl_step_ms": 401.71,
+      "rl_tokens_per_sec": 5098.2,
+      "peak_mib_trainer": 3906.8
+    },
+    "speedup_vs_pytorch": {
+      "rollout": 5.40,
+      "grpo_train": 8.02,
+      "weight_sync": 1.02,
+      "total_rl_step": 6.60
+    }
+  },
+  "qwen4_35b_a3b_megainfer_kernels_bf16": {
+    "geometry": "Qwen/Qwen4-35B-A3B exact config.json (40L = 30x GDN 16K/32V hd=128 + 10x QSA GQA 16Q/2KV hd=256, 256E top-8 H=2048 D=512)",
+    "moe_256e_top8_ms": {
+      "T=1": {"megainfer": 0.1209, "pytorch": 0.6837, "speedup": 5.66},
+      "T=16": {"megainfer": 0.4517, "pytorch": 4.2914, "speedup": 9.50},
+      "T=128": {"megainfer": 1.0377, "pytorch": 10.0358, "speedup": 9.67},
+      "T=1024": {"megainfer": 1.5638, "pytorch": 10.2262, "speedup": 6.54}
+    },
+    "gdn_decode_16k32v_ms": {"B=1": 0.0762, "B=16": 0.0753, "B=64": 0.2253},
+    "gdn_prefill_16k32v_ms": {"S=512": 0.7747, "S=2048": 2.9966},
+    "qsa_gqa_sdpa_16q2kv_hd256_ms": {
+      "S=512": {"megainfer": 0.0457, "pytorch": 0.0430},
+      "S=2048": {"megainfer": 0.2514, "pytorch": 0.2480},
+      "S=8192": {"megainfer": 2.7743, "pytorch": 2.7713}
+    },
+    "projected_40L_core_decode": {
+      "B=1_ms": 7.62,
+      "B=1_tok_s": 131.2,
+      "B=16_ms": 21.53,
+      "B=16_tok_s": 743.3
+    }
+  }
+}
