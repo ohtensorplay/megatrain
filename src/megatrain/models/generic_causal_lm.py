@@ -193,9 +193,11 @@ class GenericTrainingAttention(nn.Module):
         q_raw = self.q_proj(hidden)
         attn_gate = None
         if self.attn_output_gate:
-            half = int(q_raw.shape[-1]) // 2
-            q_raw, attn_gate = q_raw.split((half, half), dim=-1)
-        q = q_raw.reshape(batch, length, self.num_heads, self.head_dim)
+            q_pair = q_raw.reshape(batch, length, self.num_heads, 2, self.head_dim)
+            q = q_pair[:, :, :, 0, :]
+            attn_gate = q_pair[:, :, :, 1, :].reshape(batch, length, self.num_heads * self.head_dim)
+        else:
+            q = q_raw.reshape(batch, length, self.num_heads, self.head_dim)
         k = self.k_proj(hidden).reshape(batch, length, self.num_kv_heads, self.head_dim)
         v = (
             self.v_proj(hidden)

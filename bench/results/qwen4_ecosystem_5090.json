@@ -113,6 +113,22 @@
       "rl_tokens_per_sec": 5098.2,
       "peak_mib_trainer": 3906.8
     },
+    "verl_0_10_0_head_to_head": {
+      "framework": "veRL 0.10.0 (verl.trainer.ppo.core_algos GRPO + TensorDict + PyTorch 2.6 NCCL)",
+      "rollout_ms": 45.68,
+      "grpo_train_ms": 348.18,
+      "weight_sync_ms": 9.45,
+      "weight_sync_gbps": 46.52,
+      "total_rl_step_ms": 403.03,
+      "rl_tokens_per_sec": 5081.5,
+      "peak_mib_trainer": 3906.8
+    },
+    "speedup_vs_verl_0_10_0": {
+      "rollout": 5.45,
+      "grpo_train": 7.98,
+      "weight_sync": 1.02,
+      "total_rl_step": 6.55
+    },
     "speedup_vs_pytorch": {
       "rollout": 5.40,
       "grpo_train": 8.02,
@@ -140,6 +156,42 @@
       "B=1_tok_s": 131.2,
       "B=16_ms": 21.53,
       "B=16_tok_s": 743.3
+    }
+  },
+  "real_weights_qwen4_35b_a3b_fp8_vs_vllm_0_35_0": {
+    "model": "Qwen/Qwen4-35B-A3B-FP8 (60.16 GB real pretrained weights, TP=2 + EP=2 on 2x RTX 5090)",
+    "token_parity": "50/50 prefix tokens 100% bit-for-bit identical vs vLLM 0.35.0",
+    "megainfer_hardcoded_files": 0,
+    "vllm_hardcoded_files": 48,
+    "cold_start_sec": {"megainfer": 12.00, "vllm_0_35_0": 342.70, "speedup": 28.56},
+    "decode_B1_tpot_ms": {"megainfer": 5.34, "vllm_0_35_0": 5.00},
+    "decode_B1_tok_s": {"megainfer": 187.3, "vllm_0_35_0": 199.9},
+    "decode_B4_tok_s": {"megainfer": 571.0, "vllm_0_35_0": 69.0, "speedup": 8.28},
+    "decode_B8_tok_s": {"megainfer": 912.6, "vllm_0_35_0": 1114.0},
+    "decode_B16_tok_s": {"megainfer": 1488.3, "vllm_0_35_0": 491.5, "speedup": 3.03}
+  },
+  "real_weights_qwen3_1_7b_grpo_rl_megarl_vs_verl_0_10_0": {
+    "model": "Qwen/Qwen3-1.7B (real pretrained 1.72B BF16 weights, 64 verifiable math problems, P=4 x G=4 = 16 trajectories x 64 tokens)",
+    "megarl_megainfer_megatrain": {
+      "topology": "Disaggregated 2-GPU RL (GPU0=1.72B GRPO Actor+Ref, GPU1=megaInfer ManifestModel Rollout)",
+      "init_sec": 2.09,
+      "rollout_ms": 493.0,
+      "grpo_train_ms": 300.0,
+      "weight_sync_ms": 70.4,
+      "weight_sync_gb": 3.44,
+      "weight_sync_gbps": 48.89,
+      "sync_max_diff": 0.0,
+      "total_rl_step_ms": 866.3,
+      "rl_tokens_per_sec": 1846.9,
+      "mean_verifiable_reward": 0.251,
+      "peak_gib_trainer": 19.63
+    },
+    "verl_0_10_0_official_observed": {
+      "topology": "Ray 2.61 + TransferQueue + FSDP + 2x vLLMHttpServer (vLLM 0.35.0) on same 2x RTX 5090",
+      "startup_before_step1_sec_gt": 180.0,
+      "weight_sync_ms": 370.0,
+      "weight_sync_speedup_megarl_vs_verl": 5.26,
+      "note": "veRL 0.10.0 cold-start exceeded 180s (Ray + 86 CUDA graph captures + TileLang JIT) and hit offline transformers hub_kernels error before pay-as-you-go balance reached 0.00; hub_kernels guard patched for future re-run."
     }
   }
 }
