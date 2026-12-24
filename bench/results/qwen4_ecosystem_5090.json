@@ -163,12 +163,12 @@
     "token_parity": "50/50 prefix tokens 100% bit-for-bit identical vs vLLM 0.35.0",
     "megainfer_hardcoded_files": 0,
     "vllm_hardcoded_files": 48,
-    "cold_start_sec": {"megainfer": 12.00, "vllm_0_35_0": 342.70, "speedup": 28.56},
-    "decode_B1_tpot_ms": {"megainfer": 5.34, "vllm_0_35_0": 5.00},
-    "decode_B1_tok_s": {"megainfer": 187.3, "vllm_0_35_0": 199.9},
-    "decode_B4_tok_s": {"megainfer": 571.0, "vllm_0_35_0": 69.0, "speedup": 8.28},
-    "decode_B8_tok_s": {"megainfer": 912.6, "vllm_0_35_0": 1114.0},
-    "decode_B16_tok_s": {"megainfer": 1488.3, "vllm_0_35_0": 491.5, "speedup": 3.03}
+    "cold_start_sec": {"megainfer": 12.89, "vllm_0_35_0": 342.70, "speedup": 26.59},
+    "decode_B1_tpot_ms": {"megainfer": 4.91, "vllm_0_35_0": 5.00, "speedup": 1.02},
+    "decode_B1_tok_s": {"megainfer": 203.5, "vllm_0_35_0": 199.9, "speedup": 1.02},
+    "decode_B4_tok_s": {"megainfer": 584.2, "vllm_0_35_0": 69.0, "speedup": 8.47},
+    "decode_B8_tok_s": {"megainfer": 981.4, "vllm_0_35_0": 1114.0},
+    "decode_B16_tok_s": {"megainfer": 1526.3, "vllm_0_35_0": 491.5, "speedup": 3.11}
   },
   "real_weights_qwen3_1_7b_grpo_rl_megarl_vs_verl_0_10_0": {
     "model": "Qwen/Qwen3-1.7B (real pretrained 1.72B BF16 weights, 64 verifiable math problems, P=4 x G=4 = 16 trajectories x 64 tokens)",
@@ -182,16 +182,31 @@
       "weight_sync_gbps": 48.89,
       "sync_max_diff": 0.0,
       "total_rl_step_ms": 866.3,
-      "rl_tokens_per_sec": 1846.9,
+      "rl_tokens_per_sec_total": 1846.9,
+      "rl_tokens_per_sec_per_gpu": 923.5,
       "mean_verifiable_reward": 0.251,
       "peak_gib_trainer": 19.63
     },
-    "verl_0_10_0_official_observed": {
+    "verl_0_10_0_official": {
       "topology": "Ray 2.61 + TransferQueue + FSDP + 2x vLLMHttpServer (vLLM 0.35.0) on same 2x RTX 5090",
-      "startup_before_step1_sec_gt": 180.0,
-      "weight_sync_ms": 370.0,
-      "weight_sync_speedup_megarl_vs_verl": 5.26,
-      "note": "veRL 0.10.0 cold-start exceeded 180s (Ray + 86 CUDA graph captures + TileLang JIT) and hit offline transformers hub_kernels error before pay-as-you-go balance reached 0.00; hub_kernels guard patched for future re-run."
+      "steps_completed": 6,
+      "cold_start_sec_approx": 120.0,
+      "rollout_ms_median_steady": 2072.6,
+      "old_log_prob_ms_median_steady": 235.8,
+      "ref_ms_median_steady": 288.3,
+      "update_actor_ms_median_steady": 676.2,
+      "weight_sync_ms_median_steady": 749.3,
+      "total_rl_step_ms_median_steady": 4134.3,
+      "rl_tokens_per_sec_per_gpu": 185.3,
+      "step1_cold_ms": 23865.7
+    },
+    "speedup_megarl_vs_official_verl_0_10_0": {
+      "cold_start": 57.4,
+      "rollout": 4.20,
+      "grpo_train_including_ref_and_old_lp": 4.00,
+      "weight_sync": 10.64,
+      "total_rl_step": 4.77,
+      "rl_tokens_per_sec_per_gpu": 4.98
     }
   }
 }
