@@ -39,18 +39,24 @@ from tensorplay.nn.modules.container import ModuleList
 from tensorplay.nn.modules.linear import Linear
 from tensorplay.nn.modules.module import Module
 
-try:
-    import triton
-    import triton.language as tl
-except Exception:  # pragma: no cover - optional GPU acceleration
-    triton = None  # type: ignore[assignment]
-    tl = None  # type: ignore[assignment]
-
 _TRITON_GROUPED_MM_GRAD_W = None
+_TRITON_IMPORT_FAILED = False
 _TRITON_DRIVER_BOUND = False
 
 
-if triton is not None:
+def _get_triton_grouped_grad_w():
+    """Return the grouped-GEMM weight-gradient Triton launcher if available."""
+    global _TRITON_GROUPED_MM_GRAD_W, _TRITON_IMPORT_FAILED, _TRITON_DRIVER_BOUND
+    if _TRITON_GROUPED_MM_GRAD_W is not None:
+        return _TRITON_GROUPED_MM_GRAD_W
+    if _TRITON_IMPORT_FAILED:
+        return None
+    try:
+        import triton
+        import triton.language as tl
+    except Exception:  # pragma: no cover - optional GPU acceleration
+        _TRITON_IMPORT_FAILED = True
+        return None
 
     @triton.jit
     def _grouped_mm_grad_w_kernel(
@@ -103,15 +109,6 @@ if triton is not None:
 
         c_ptrs = C_ptr + e * stride_ce + offs_k[:, None] * stride_ck + offs_n[None, :] * stride_cn
         tl.store(c_ptrs, acc.to(C_ptr.dtype.element_ty), mask=mask_k[:, None] & mask_n[None, :])
-
-
-def _get_triton_grouped_grad_w():
-    """Return the grouped-GEMM weight-gradient Triton launcher if available."""
-    global _TRITON_GROUPED_MM_GRAD_W, _TRITON_DRIVER_BOUND
-    if _TRITON_GROUPED_MM_GRAD_W is not None:
-        return _TRITON_GROUPED_MM_GRAD_W
-    if triton is None:
-        return None
 
     if not _TRITON_DRIVER_BOUND:
         # Bind Triton's active CUDA driver to TensorPlay so launches from
