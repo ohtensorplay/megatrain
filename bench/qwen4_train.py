@@ -61,8 +61,8 @@ def build_config(args) -> Qwen4TextConfig:
         output_gate_type="sigmoid",
         linear_num_key_heads=args.heads,
         linear_num_value_heads=2 * args.heads,
-        linear_key_head_dim=args.head_dim,
-        linear_value_head_dim=args.head_dim,
+        linear_key_head_dim=args.linear_head_dim or args.head_dim,
+        linear_value_head_dim=args.linear_head_dim or args.head_dim,
         linear_conv_kernel_dim=4,
         mamba_ssm_dtype="float32",
         full_attention_interval=4,
@@ -123,6 +123,9 @@ def main() -> None:
     parser.add_argument("--indexer-budget", type=int, default=2048)
     parser.add_argument("--vocab", type=int, default=256)
     parser.add_argument("--lr", type=float, default=3e-4)
+    parser.add_argument("--dtype", default="float32", choices=("float32", "bfloat16"))
+    parser.add_argument("--packed-moe", action="store_true")
+    parser.add_argument("--linear-head-dim", type=int, default=0)
     args = parser.parse_args()
 
     world = int(os.environ.get("WORLD_SIZE", "1"))
@@ -132,9 +135,10 @@ def main() -> None:
         dist.init_process_group(backend="nccl")
         tp.cuda.set_device(local_rank)
     device = f"cuda:{local_rank}" if tp.cuda.is_available() else "cpu"
+    dtype = tp.bfloat16 if args.dtype == "bfloat16" else tp.float32
 
     config = build_config(args)
-    model = Qwen4ForCausalLM(config, device=device)
+    model = Qwen4ForCausalLM(config, packed_moe=args.packed_moe, device=device, dtype=dtype)
     trainer = BaseTrainer(
         model,
         TrainerConfig(

@@ -268,7 +268,7 @@ class GatedDeltaNet(Module):
 
         core = chunk_gated_delta_rule(q, k, v, decay, beta, scale=self.scale)
         gate = z.reshape(batch, tokens, self.num_value_heads, self.value_dim).transpose(1, 2)
-        gated = self.norm(core) * F.silu(gate)
+        gated = self.norm(core.to(x.dtype)) * F.silu(gate)
         return self.out_proj(gated.transpose(1, 2).reshape(batch, tokens, self.value_width))
 
 
@@ -476,6 +476,7 @@ class Qwen4DecoderLayer(Module):
         config: Qwen4TextConfig,
         layer_index: int,
         *,
+        packed_moe: bool = False,
         device=None,
         dtype=None,
     ) -> None:
@@ -512,6 +513,7 @@ class Qwen4DecoderLayer(Module):
             gated=True,
             shared_experts=max(1, int(bool(config.shared_expert_intermediate_size))),
             bias=False,
+            packed=packed_moe,
             device=device,
             dtype=dtype,
         )
@@ -529,13 +531,20 @@ class Qwen4DecoderLayer(Module):
 class Qwen4ForCausalLM(Module):
     """Training forward of a Qwen4 text decoder."""
 
-    def __init__(self, config: Qwen4TextConfig, *, device=None, dtype=None) -> None:
+    def __init__(
+        self,
+        config: Qwen4TextConfig,
+        *,
+        packed_moe: bool = False,
+        device=None,
+        dtype=None,
+    ) -> None:
         super().__init__()
         self.config = config
         self.embed = nn.Embedding(config.vocab_size, config.hidden_size, device=device, dtype=dtype)
         self.layers = ModuleList(
             [
-                Qwen4DecoderLayer(config, index, device=device, dtype=dtype)
+                Qwen4DecoderLayer(config, index, packed_moe=packed_moe, device=device, dtype=dtype)
                 for index in range(config.num_hidden_layers)
             ]
         )

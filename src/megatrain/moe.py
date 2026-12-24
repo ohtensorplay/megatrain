@@ -29,12 +29,154 @@ reduced by data parallelism as usual.
 
 from __future__ import annotations
 
+import math
+
 import tensorplay as tp
+import tensorplay.nn as nn
 import tensorplay.nn.functional as F
 from tensorplay.autograd.function import Function
 from tensorplay.nn.modules.container import ModuleList
 from tensorplay.nn.modules.linear import Linear
 from tensorplay.nn.modules.module import Module
+
+try:
+    import triton
+    import triton.language as tl
+except Exception:  # pragma: no cover - optional GPU acceleration
+    triton = None  # type: ignore[assignment]
+    tl = None  # type: ignore[assignment]
+
+_TRITON_GROUPED_MM_GRAD_W = None
+_TRITON_DRIVER_BOUND = False
+
+
+if triton is not None:
+
+    @triton.jit
+    def _grouped_mm_grad_w_kernel(
+        A_ptr,
+        B_ptr,
+        C_ptr,
+        offs_ptr,
+        stride_am,
+        stride_ak,
+        stride_bm,
+        stride_bn,
+        stride_ce,
+        stride_ck,
+        stride_cn,
+        K: tl.constexpr,
+        N: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+        USE_IEEE: tl.constexpr,
+    ):
+        e = tl.program_id(0)
+        pid_kn = tl.program_id(1)
+        num_n = tl.cdiv(N, BLOCK_N)
+        pid_k = pid_kn // num_n
+        pid_n = pid_kn % num_n
+
+        start = tl.load(offs_ptr + e - 1) if e > 0 else 0
+        end = tl.load(offs_ptr + e)
+
+        offs_k = pid_k * BLOCK_K + tl.arange(0, BLOCK_K)
+        offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        mask_k = offs_k < K
+        mask_n = offs_n < N
+
+        acc = tl.zeros((BLOCK_K, BLOCK_N), dtype=tl.float32)
+        m = start
+        while m < end:
+            offs_m = m + tl.arange(0, BLOCK_M)
+            mask_m = offs_m < end
+            a_ptrs = A_ptr + offs_m[:, None] * stride_am + offs_k[None, :] * stride_ak
+            b_ptrs = B_ptr + offs_m[:, None] * stride_bm + offs_n[None, :] * stride_bn
+            a = tl.load(a_ptrs, mask=mask_m[:, None] & mask_k[None, :], other=0.0)
+            b = tl.load(b_ptrs, mask=mask_m[:, None] & mask_n[None, :], other=0.0)
+            if USE_IEEE:
+                acc += tl.dot(tl.trans(a), b, input_precision="ieee")
+            else:
+                acc += tl.dot(tl.trans(a), b)
+            m += BLOCK_M
+
+        c_ptrs = C_ptr + e * stride_ce + offs_k[:, None] * stride_ck + offs_n[None, :] * stride_cn
+        tl.store(c_ptrs, acc.to(C_ptr.dtype.element_ty), mask=mask_k[:, None] & mask_n[None, :])
+
+
+def _get_triton_grouped_grad_w():
+    """Return the grouped-GEMM weight-gradient Triton launcher if available."""
+    global _TRITON_GROUPED_MM_GRAD_W, _TRITON_DRIVER_BOUND
+    if _TRITON_GROUPED_MM_GRAD_W is not None:
+        return _TRITON_GROUPED_MM_GRAD_W
+    if triton is None:
+        return None
+
+    if not _TRITON_DRIVER_BOUND:
+        # Bind Triton's active CUDA driver to TensorPlay so launches from
+        # TensorPlay's C++ autograd worker threads never call into libtorch.
+        drv = triton.runtime.driver.active
+        drv.get_current_device = lambda: tp.cuda.current_device()
+        drv.get_current_stream = lambda dev: tp.cuda.current_stream(dev).cuda_stream
+        _TRITON_DRIVER_BOUND = True
+
+    def _run(a, b, offs, num_experts: int):
+        a_c = a.contiguous()
+        b_c = b.contiguous()
+        _, k_dim = a_c.shape
+        n_dim = b_c.shape[1]
+        out = tp.empty((num_experts, k_dim, n_dim), dtype=a_c.dtype, device=a_c.device)
+        block_k = 64 if k_dim >= 64 else 32
+        block_n = 64 if n_dim >= 64 else 32
+        block_m = 32
+        use_ieee = a_c.dtype == tp.float32
+        grid = (num_experts, triton.cdiv(k_dim, block_k) * triton.cdiv(n_dim, block_n))
+        _grouped_mm_grad_w_kernel[grid](
+            a_c,
+            b_c,
+            out,
+            offs,
+            a_c.stride(0),
+            a_c.stride(1),
+            b_c.stride(0),
+            b_c.stride(1),
+            out.stride(0),
+            out.stride(1),
+            out.stride(2),
+            K=k_dim,
+            N=n_dim,
+            BLOCK_K=block_k,
+            BLOCK_N=block_n,
+            BLOCK_M=block_m,
+            USE_IEEE=use_ieee,
+            num_warps=4,
+        )
+        return out
+
+    _TRITON_GROUPED_MM_GRAD_W = _run
+    return _TRITON_GROUPED_MM_GRAD_W
+
+
+class _GroupedMM(Function):
+    """Differentiable grouped GEMM backed by CUDA ``F.grouped_mm`` + Triton ``grad_w``."""
+
+    @staticmethod
+    def forward(ctx, x, weight, offs):
+        ctx.save_for_backward(x, weight, offs)
+        with tp.no_grad():
+            return F.grouped_mm(x, weight, offs)
+
+    @staticmethod
+    def backward(ctx, grad_out):
+        x, weight, offs = ctx.saved_tensors
+        grad_w_fn = _get_triton_grouped_grad_w()
+        with tp.no_grad():
+            grad_out_c = grad_out.contiguous()
+            grad_x = F.grouped_mm(grad_out_c, weight.transpose(1, 2).contiguous(), offs)
+            grad_w = grad_w_fn(x, grad_out_c, offs, weight.shape[0])
+        return grad_x, grad_w, None
+
 
 __all__ = [
     "ExpertMLP",
@@ -194,6 +336,7 @@ class MoE(Module):
         gated: bool = False,
         shared_experts: int = 0,
         bias: bool = True,
+        packed: bool = False,
         device=None,
         dtype=None,
     ) -> None:
@@ -205,6 +348,8 @@ class MoE(Module):
             raise ValueError(f"num_experts {num_experts} must divide by the group size {world}")
         if top_k < 1 or top_k > num_experts:
             raise ValueError(f"top_k {top_k} must be in [1, {num_experts}]")
+        if packed and (not gated or bias or activation != "silu"):
+            raise ValueError("packed MoE requires gated=True, activation='silu', bias=False")
         self.hidden = hidden
         self.num_experts = num_experts
         self.top_k = top_k
@@ -213,23 +358,41 @@ class MoE(Module):
         self.local_experts = num_experts // world
         self.rank = _group_rank(group)
         self.expert_start = self.rank * self.local_experts
+        self.gated = gated
+        self.bias = bias
+        self.packed = packed
         self.gate = Linear(hidden, num_experts, bias=False, device=device, dtype=dtype)
         if ffn_hidden is None:
             ffn_hidden = 4 * hidden
-        self.experts = ModuleList(
-            [
-                ExpertMLP(
-                    hidden,
-                    ffn_hidden,
-                    activation=activation,
-                    gated=gated,
-                    bias=bias,
-                    device=device,
-                    dtype=dtype,
-                )
-                for _ in range(self.local_experts)
-            ]
-        )
+        self.ffn_hidden = ffn_hidden
+        if packed:
+            self.experts = None
+            w_gu = tp.empty(
+                (self.local_experts, hidden, 2 * ffn_hidden), device=device, dtype=dtype
+            )
+            w_dn = tp.empty((self.local_experts, ffn_hidden, hidden), device=device, dtype=dtype)
+            with tp.no_grad():
+                w_gu.normal_(0.0, 1.0 / math.sqrt(hidden))
+                w_dn.normal_(0.0, 1.0 / math.sqrt(ffn_hidden))
+            self.w_gate_up = nn.Parameter(w_gu)
+            self.w_down = nn.Parameter(w_dn)
+        else:
+            self.w_gate_up = None
+            self.w_down = None
+            self.experts = ModuleList(
+                [
+                    ExpertMLP(
+                        hidden,
+                        ffn_hidden,
+                        activation=activation,
+                        gated=gated,
+                        bias=bias,
+                        device=device,
+                        dtype=dtype,
+                    )
+                    for _ in range(self.local_experts)
+                ]
+            )
         # Shared experts are replicated: every rank runs them on every token,
         # so they take no part in the expert sharding or the exclusion set.
         self.shared = (
@@ -267,7 +430,8 @@ class MoE(Module):
             )
         rank = _group_rank(group)
         local = self.num_experts // world
-        if world == self.world and rank == self.rank and len(self.experts) == local:
+        cur_local = self.w_gate_up.shape[0] if self.packed else len(self.experts)
+        if world == self.world and rank == self.rank and cur_local == local:
             self.group = group
             return
         start = rank * local
@@ -276,7 +440,85 @@ class MoE(Module):
         self.rank = rank
         self.local_experts = local
         self.expert_start = start
-        self.experts = self.experts[start : start + local]
+        if self.packed:
+            self.w_gate_up = nn.Parameter(
+                self.w_gate_up.detach()[start : start + local].contiguous()
+            )
+            self.w_down = nn.Parameter(self.w_down.detach()[start : start + local].contiguous())
+        else:
+            self.experts = self.experts[start : start + local]
+
+    def _can_use_grouped_cuda(self, x) -> bool:
+        return (
+            x.device.type == "cuda"
+            and self.gated
+            and not self.bias
+            and self.local_experts >= 2
+            and _get_triton_grouped_grad_w() is not None
+        )
+
+    def _forward_grouped_cuda(self, flat, weights, indices):
+        tokens = flat.shape[0]
+        flat_e = indices.reshape(-1)
+        flat_w = weights.reshape(-1)
+        order = tp.argsort(flat_e)
+        sorted_e = flat_e.index_select(0, order)
+        tok_ids = (tp.arange(tokens * self.top_k, device=flat.device) // self.top_k).index_select(
+            0, order
+        )
+        sorted_w = flat_w.index_select(0, order)
+        counts = tp.bincount(sorted_e, minlength=self.num_experts)
+        offs = counts.cumsum(0)
+
+        if self.world == 1:
+            local_tok = tok_ids
+            local_w = sorted_w
+            local_offs = offs.to(tp.int32)
+            has_local = True
+        else:
+            s0 = int(offs[self.expert_start - 1].item()) if self.expert_start > 0 else 0
+            e0 = int(offs[self.expert_start + self.local_experts - 1].item())
+            has_local = e0 > s0
+            if has_local:
+                local_tok = tok_ids[s0:e0]
+                local_w = sorted_w[s0:e0]
+                local_offs = (
+                    offs[self.expert_start : self.expert_start + self.local_experts] - s0
+                ).to(tp.int32)
+
+        if not has_local:
+            return tp.zeros_like(flat)
+
+        x_sorted = flat.index_select(0, local_tok)
+        if self.packed:
+            w_gate_up = self.w_gate_up
+            w_down = self.w_down
+        else:
+            # Stack per-expert weights differentiably so gradients route back to
+            # every experts.{i}.{gate,fc1,fc2}.weight without changing state_dict.
+            w_gate_up = (
+                tp.stack(
+                    [
+                        tp.cat((expert.gate.weight, expert.fc1.weight), dim=0)
+                        for expert in self.experts
+                    ]
+                )
+                .transpose(1, 2)
+                .contiguous()
+            )
+            w_down = (
+                tp.stack([expert.fc2.weight for expert in self.experts])
+                .transpose(1, 2)
+                .contiguous()
+            )
+
+        gu = _GroupedMM.apply(x_sorted, w_gate_up, local_offs)
+        gate_part, up_part = gu.chunk(2, dim=-1)
+        hidden_part = F.silu(gate_part) * up_part
+        y_sorted = _GroupedMM.apply(hidden_part, w_down, local_offs) * local_w.to(
+            flat.dtype
+        ).unsqueeze(-1)
+        return tp.zeros_like(flat).index_add(0, local_tok, y_sorted)
 
     def forward(self, x):
         shape = x.shape
@@ -292,19 +534,40 @@ class MoE(Module):
         weights, indices = tp.topk(probs, self.top_k, dim=-1)
         weights = weights / weights.sum(dim=-1, keepdim=True).clamp(min=1e-9)
 
-        out = tp.zeros_like(flat)
-        for local in range(self.local_experts):
-            global_expert = self.expert_start + local
-            matched = indices == global_expert
-            token_has = matched.any(dim=-1)
-            token_index = token_has.nonzero().reshape(-1)
-            if token_index.numel() == 0:
-                continue
-            gate_weight = (weights * matched.to(weights.dtype)).sum(dim=-1, keepdim=True)[
-                token_index
-            ]
-            expert_out = self.experts[local](flat[token_index]) * gate_weight
-            out = out.index_add(0, token_index, expert_out)
+        if self._can_use_grouped_cuda(flat):
+            out = self._forward_grouped_cuda(flat, weights, indices)
+        elif self.packed:
+            out = tp.zeros_like(flat)
+            for local in range(self.local_experts):
+                global_expert = self.expert_start + local
+                matched = indices == global_expert
+                token_has = matched.any(dim=-1)
+                token_index = token_has.nonzero().reshape(-1)
+                if token_index.numel() == 0:
+                    continue
+                gate_weight = (weights * matched.to(weights.dtype)).sum(dim=-1, keepdim=True)[
+                    token_index
+                ]
+                gu = flat[token_index] @ self.w_gate_up[local]
+                g_part, u_part = gu.chunk(2, dim=-1)
+                expert_out = (
+                    (F.silu(g_part) * u_part) @ self.w_down[local] * gate_weight.to(flat.dtype)
+                )
+                out = out.index_add(0, token_index, expert_out)
+        else:
+            out = tp.zeros_like(flat)
+            for local in range(self.local_experts):
+                global_expert = self.expert_start + local
+                matched = indices == global_expert
+                token_has = matched.any(dim=-1)
+                token_index = token_has.nonzero().reshape(-1)
+                if token_index.numel() == 0:
+                    continue
+                gate_weight = (weights * matched.to(weights.dtype)).sum(dim=-1, keepdim=True)[
+                    token_index
+                ]
+                expert_out = self.experts[local](flat[token_index]) * gate_weight
+                out = out.index_add(0, token_index, expert_out)
 
         # Each rank holds only its experts' contribution; sum them so every
         # rank has the complete block output.
@@ -349,7 +612,11 @@ def expert_sharded_parameter_names(module) -> set[str]:
         if not _is_ep_moe(submodule):
             continue
         prefix = f"{module_name}." if module_name else ""
-        for local in range(submodule.local_experts):
-            for param_name, _ in submodule.experts[local].named_parameters():
-                names.add(f"{prefix}experts.{local}.{param_name}")
+        if getattr(submodule, "packed", False):
+            names.add(f"{prefix}w_gate_up")
+            names.add(f"{prefix}w_down")
+        else:
+            for local in range(submodule.local_experts):
+                for param_name, _ in submodule.experts[local].named_parameters():
+                    names.add(f"{prefix}experts.{local}.{param_name}")
     return names
