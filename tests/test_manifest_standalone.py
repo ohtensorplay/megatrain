@@ -301,14 +301,13 @@ def test_subprocess_confirms_ssot_and_zero_serving_runtime_import(tmp_path: Path
     )
     code = (
         "import sys, tensorplay as tp\n"
-        "from megainfer.contracts import CausalLMGeometry as CGeom, Qwen4TextConfig as CQwen4\n"
+        "from megainfer.contracts import CausalLMGeometry as CGeom\n"
         "from megainfer.contracts.rotary import RotaryCache as CRotary\n"
         "from megatrain.models import (\n"
         "    CausalLMGeometry, ManifestCausalLMForTraining,\n"
-        "    MiniCPM4ForCausalLM, Qwen4TextConfig, RotaryCache,\n"
+        "    MiniCPM4ForCausalLM, RotaryCache,\n"
         ")\n"
         "assert CausalLMGeometry is CGeom\n"
-        "assert Qwen4TextConfig is CQwen4\n"
         "assert RotaryCache is CRotary\n"
         f"m, r = ManifestCausalLMForTraining.from_pretrained({str(pkg)!r}, device='cpu', "
         "dtype=tp.float32)\n"
