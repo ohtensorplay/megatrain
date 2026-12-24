@@ -234,3 +234,58 @@ def test_pipeline_runner_validation_and_step(monkeypatch) -> None:
     runner.zero_grad()
     assert runner.step(tp.tensor([[1, 2]])) == "stage-ok"
     assert runner.schedule.calls == 1
+
+
+def test_ddp_checkpoint_unwraps_module_prefix(tmp_path) -> None:
+    class _FakeDDP(nn.Module):
+        def __init__(self, inner: nn.Module) -> None:
+            super().__init__()
+            self.module = inner
+
+        def forward(self, *args, **kwargs):
+            return self.module(*args, **kwargs)
+
+    inner = _TinyLM()
+    wrapped = _FakeDDP(inner)
+    trainer = BaseTrainer(
+        wrapped,
+        TrainerConfig(
+            device="cpu",
+            amp=False,
+            checkpoint_dir=str(tmp_path),
+            sharded_checkpoint=True,
+        ),
+    )
+    step_dir = tmp_path / "step-ddp"
+    trainer.save_checkpoint(step_dir, sharded=True)
+
+    fresh = _TinyLM()
+    reloader = BaseTrainer(fresh, TrainerConfig(device="cpu", amp=False))
+    reloader.load_checkpoint(step_dir)
+    for k, v in inner.state_dict().items():
+        assert not k.startswith("module.")
+        assert float((fresh.state_dict()[k] - v).abs().max().item()) == 0.0
+
+
+def test_base_trainer_moves_cpu_policy_before_parallel_wrap(monkeypatch) -> None:
+    seen_devices: list[str] = []
+
+    class _MockPolicy(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.w = nn.Parameter(tp.zeros((4, 4)))
+            self.moved_to: str | None = None
+
+        def to(self, device):
+            self.moved_to = str(device)
+            return self
+
+    policy = _MockPolicy()
+
+    def _fake_build(self, mod):
+        seen_devices.append(str(getattr(mod, "moved_to", None)))
+        return mod
+
+    monkeypatch.setattr(BaseTrainer, "_build_parallel_policy", _fake_build)
+    BaseTrainer(policy, TrainerConfig(device="cuda:0", amp=False, parallel="none"))
+    assert seen_devices == ["cuda:0"]

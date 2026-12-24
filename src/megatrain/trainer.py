@@ -140,6 +140,16 @@ class BaseTrainer:
             name: prepare_aux_module(spec, self.config.device)
             for name, spec in (aux_models or {}).items()
         }
+        # Move host-initialized modules onto the configured accelerator before
+        # wrapping in DDP/FSDP/TP so distributed wrappers see GPU parameters.
+        if self._device_type != "cpu" and hasattr(self.policy, "to"):
+            first_param = next(iter(self.policy.parameters()), None)
+            if (
+                first_param is not None
+                and str(first_param.device) != str(self.config.device)
+                and getattr(first_param.device, "type", "") != "meta"
+            ):
+                self.policy = self.policy.to(self.config.device)
         # Parallelism can replace parameter objects (tensor parallelism splits
         # a weight into rank-local shards), so it is applied before the
         # optimizer captures the parameter list.
@@ -976,7 +986,8 @@ class BaseTrainer:
 
         # Snapshot all mutable state to CPU synchronously so subsequent
         # optimizer steps cannot race with background serialization.
-        model_snap = _snapshot_tree_cpu(self.policy.state_dict())
+        raw_policy = getattr(self.policy, "module", self.policy)
+        model_snap = _snapshot_tree_cpu(raw_policy.state_dict())
         opt_snap = _snapshot_tree_cpu(_optimizer_state_to_mega(self.optimizer.state_dict()))
         sched_snap = (
             _snapshot_tree_cpu(self.scheduler.state_dict())
@@ -1127,7 +1138,8 @@ class BaseTrainer:
                 actual = _digest(root / name)
                 if actual != expected:
                     raise ValueError(f"checksum mismatch for {name}: {actual} != {expected}")
-            self.policy.load_state_dict(tp.load(root / "model.mega"))
+            raw_policy = getattr(self.policy, "module", self.policy)
+            raw_policy.load_state_dict(tp.load(root / "model.mega"))
             if "optimizer.mega" in payload["files"]:
                 saved = tp.load(root / "optimizer.mega")
                 self.optimizer.load_state_dict(_optimizer_state_from_mega(saved))
@@ -1155,7 +1167,8 @@ class BaseTrainer:
                 if actual != expected:
                     raise ValueError(f"checksum mismatch for {name}: {actual} != {expected}")
             prefix = f"rank{rank:05d}_"
-            self.policy.load_state_dict(tp.load(root / f"{prefix}model.mega"))
+            raw_policy = getattr(self.policy, "module", self.policy)
+            raw_policy.load_state_dict(tp.load(root / f"{prefix}model.mega"))
             opt_file = f"{prefix}optimizer.mega"
             if opt_file in rank_files:
                 self.optimizer.load_state_dict(_optimizer_state_from_mega(tp.load(root / opt_file)))
