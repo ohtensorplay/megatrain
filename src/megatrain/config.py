@@ -84,6 +84,14 @@ class TrainerConfig:
                     and receives ``cp_group`` from the trainer.
     ``cp-dp``       context parallelism on the innermost axis plus DDP over the
                     examples (CP x DP).
+    ``domain``      non-causal spatial / geometric domain parallelism over
+                    ``parallel_domain_size`` ranks: each rank owns a shard of
+                    mesh vertices, point-cloud points, or structured grid cells
+                    and communicates via
+                    :func:`tensorplay.nn.parallel.domain_parallel_reduce_slices`
+                    or :func:`tensorplay.nn.parallel.halo_exchange`.
+    ``domain-dp``   spatial domain parallelism on the innermost axis plus DDP
+                    over independent geometry samples (Domain x DP).
     ``ep``          expert parallelism over ``parallel_ep_size`` ranks: each
                     rank owns a disjoint block of the MoE experts and runs it
                     on the same tokens, so the block output and routed
@@ -129,6 +137,15 @@ class TrainerConfig:
     sequence block split: each rank runs on ``sequence / cp_size`` tokens and
     passes the global position ids (block offset included) to its positional
     embedding.
+    """
+
+    parallel_domain_size: int = 1
+    """Spatial domain-parallel group size for ``parallel`` in ``domain`` / ``domain-dp``.
+
+    Must divide the world size. The trainer assigns ``domain_group``,
+    ``domain_size``, ``domain_rank`` and ``domain_dp_size`` on the policy so
+    physics neural operators (e.g. :class:`UniversalNeuralOperator`) reduce
+    compact physics slices or exchange spatial halos across subdomains.
     """
 
     parallel_tp_sequence: bool = False
