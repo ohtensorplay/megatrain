@@ -30,6 +30,14 @@
 
 ## 边界
 
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./docs/images/architecture/megatrain-arch-zh-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="./docs/images/architecture/megatrain-arch-zh-light.png">
+    <img src="./docs/images/architecture/megatrain-arch-zh-light.png" alt="megaTrain 通用训练内核架构" width="100%">
+  </picture>
+</p>
+
 | 层 | 负责 |
 | --- | --- |
 | **megaTrain**（本仓库） | 优化器、DDP/FSDP/HSDP/TP×DP/ZeRO、compile、AMP、梯度裁剪、microbatch 累积、打包、checkpoint/RNG/恢复、通用 CE/KL 目标 |

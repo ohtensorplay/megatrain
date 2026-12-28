@@ -17,13 +17,19 @@ dependencies:
 
 from __future__ import annotations
 
+import inspect
 from typing import Any
 
 import tensorplay as tp
 import tensorplay.nn.functional as F
 
-from .chat_data import PreferenceBatch
-from .losses import TensorBatch, sft_loss, token_logprobs
+from .chat_data import PreferenceBatch, concat_preference_batch
+from .losses import (
+    TensorBatch,
+    _binary_mask,
+    _linear_cross_entropy_on_device,
+    token_logprobs,
+)
 
 ALIGNMENT_LOSS_TYPES = ("dpo", "orpo", "simpo", "kto")
 
@@ -34,6 +40,7 @@ __all__ = [
     "orpo_loss",
     "preference_step",
     "sequence_logprobs",
+    "sequence_logprobs_with_head",
     "simpo_loss",
 ]
 
@@ -305,6 +312,132 @@ def kto_loss(
     return total_loss, diag
 
 
+def sequence_logprobs_with_head(
+    hidden: tp.Tensor,
+    batch: TensorBatch,
+    head_weight: tp.Tensor,
+    *,
+    head_bias: tp.Tensor | None = None,
+    logit_scale: float = 1.0,
+    final_logit_softcapping: float = 0.0,
+    ce_chunk_tokens: int | None = 1024,
+) -> tuple[tp.Tensor, tp.Tensor, tp.Tensor]:
+    """Compute per-sequence response log-probs directly from hidden states without
+    materializing ``[B, L, vocab]`` logits.
+
+    Projects only active supervised tokens (``loss_mask[:, 1:] == 1``) through
+    ``head_weight`` using chunked native ``F.linear_cross_entropy``, eliminating
+    both prompt/pad projection waste and multi-GB full-vocabulary logits buffers.
+
+    Returns:
+        ``(sum_logps, lengths, mean_logps)``, each of shape ``[B]``.
+    """
+    bsz, seq_len, hidden_dim = int(hidden.shape[0]), int(hidden.shape[1]), int(hidden.shape[2])
+    if seq_len <= 1:
+        zero = hidden.sum() * 0.0
+        zeros_b = tp.stack([zero for _ in range(bsz)], dim=0)
+        ones_b = tp.ones((bsz,), dtype=zeros_b.dtype, device=zeros_b.device)
+        return zeros_b, ones_b, zeros_b
+
+    # Fall back cleanly when softcapping or non-binary masks require raw logits.
+    active_info = (
+        batch.active_targets(device=hidden.device)
+        if final_logit_softcapping <= 0.0
+        and _binary_mask(batch)
+        and hasattr(batch, "active_targets")
+        else None
+    )
+    if active_info is None:
+        logits = F.linear(hidden, head_weight, head_bias)
+        if logit_scale != 1.0:
+            logits = logits * float(logit_scale)
+        if final_logit_softcapping > 0.0:
+            cap = float(final_logit_softcapping)
+            logits = tp.tanh(logits / cap) * cap
+        ids = (
+            batch.input_ids.to(logits.device)
+            if batch.input_ids.device != logits.device
+            else batch.input_ids
+        )
+        mask = (
+            batch.loss_mask.to(logits.device)
+            if batch.loss_mask.device != logits.device
+            else batch.loss_mask
+        )
+        return sequence_logprobs(logits, ids, mask)
+
+    active_idx, active_ids, row_counts, total_rows = active_info
+    n_active = int(active_idx.shape[0])
+    if n_active == 0:
+        zero = hidden.sum() * 0.0
+        zeros_b = tp.stack([zero for _ in range(bsz)], dim=0)
+        ones_b = tp.ones((bsz,), dtype=zeros_b.dtype, device=zeros_b.device)
+        return zeros_b, ones_b, zeros_b
+
+    dev_ctx = (
+        tp.cuda.device(hidden.device) if getattr(hidden.device, "type", None) == "cuda" else None
+    )
+    if dev_ctx is not None:
+        dev_ctx.__enter__()
+    try:
+        all_rows = hidden[:, :-1, :].reshape(-1, hidden_dim)
+        if n_active < total_rows:
+            rows = all_rows.index_select(0, active_idx)
+            targets = active_ids
+        else:
+            rows = all_rows
+            targets = batch.input_ids[:, 1:].reshape(-1)
+            if targets.device != rows.device:
+                targets = targets.to(rows.device)
+
+        eff_bias = head_bias
+        if logit_scale != 1.0:
+            scale_f = float(logit_scale)
+            rows = rows * scale_f
+            if eff_bias is not None:
+                eff_bias = eff_bias * scale_f
+
+        token_ce = _linear_cross_entropy_on_device(
+            rows,
+            head_weight,
+            targets,
+            head_bias=eff_bias,
+            ignore_index=-100,
+            ce_chunk_tokens=ce_chunk_tokens,
+        )
+        neg_ce = -token_ce
+        row_sums: list[tp.Tensor] = []
+        pos = 0
+        for cnt in row_counts:
+            if cnt > 0:
+                row_sums.append(neg_ce[pos : pos + cnt].sum())
+                pos += cnt
+            else:
+                row_sums.append(neg_ce.sum() * 0.0)
+        sum_logps = tp.stack(row_sums, dim=0)
+        lengths = tp.tensor(
+            [float(max(1, c)) for c in row_counts],
+            dtype=sum_logps.dtype,
+            device=sum_logps.device,
+        )
+        mean_logps = sum_logps / lengths
+        return sum_logps, lengths, mean_logps
+    finally:
+        if dev_ctx is not None:
+            dev_ctx.__exit__(None, None, None)
+
+
+def _supports_hidden_head(model: Any) -> bool:
+    if not hasattr(model, "output_head_weight"):
+        return False
+    fn = getattr(model, "forward", model)
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return "return_hidden" in params
+
+
 def preference_step(
     model: Any,
     batch: PreferenceBatch,
@@ -314,24 +447,69 @@ def preference_step(
     lambda_or: float = 0.1,
     gamma: float = 0.5,
     device: str = "cpu",
+    ce_chunk_tokens: int | None = 1024,
 ) -> tuple[tp.Tensor, dict[str, tp.Tensor]]:
-    """Execute a single forward pass and compute preference loss for a pair batch.
+    """Execute a single concatenated ``[chosen, rejected]`` forward pass and compute
+    preference loss for a pair batch.
+
+    When ``model`` supports ``return_hidden=True`` and ``output_head_weight`` (e.g.
+    :class:`~megatrain.models.GenericCausalLMForTraining`), uses active-token
+    filtered :func:`sequence_logprobs_with_head` to avoid materializing full
+    ``[2*B, L, vocab]`` logits and derives chosen SFT-NLL with zero redundant CE
+    passes.
 
     Supported objectives: ``"orpo"``, ``"simpo"``, ``"dpo"``.
     """
-    tb_c = TensorBatch(batch.chosen, device=device)
-    tb_r = TensorBatch(batch.rejected, device=device)
+    n_pairs = batch.size
+    tb_pair = TensorBatch(concat_preference_batch(batch), device=device)
 
-    out_c = model(tb_c.input_ids)
-    logits_c = out_c.logits if hasattr(out_c, "logits") else out_c
-    sum_c, len_c, mean_c = sequence_logprobs(logits_c, tb_c.input_ids, tb_c.loss_mask)
+    if _supports_hidden_head(model):
+        fn = getattr(model, "forward", model)
+        params = inspect.signature(fn).parameters
+        fwd_kwargs: dict[str, Any] = {"return_hidden": True}
+        if "return_mtp" in params:
+            fwd_kwargs["return_mtp"] = False
+        hidden = model(tb_pair, **fwd_kwargs)
+        hw = model.output_head_weight
+        hw = hw() if callable(hw) else hw
+        head_bias = getattr(getattr(model, "lm_head", None), "bias", None)
+        cfg = getattr(model, "config", None)
+        logit_scale = float(getattr(cfg, "logit_scale", 1.0) or 1.0)
+        softcap = float(getattr(cfg, "final_logit_softcapping", 0.0) or 0.0)
+        sum_all, _, mean_all = sequence_logprobs_with_head(
+            hidden,
+            tb_pair,
+            hw,
+            head_bias=head_bias,
+            logit_scale=logit_scale,
+            final_logit_softcapping=softcap,
+            ce_chunk_tokens=ce_chunk_tokens,
+        )
+    else:
+        fn = getattr(model, "forward", model)
+        try:
+            params = inspect.signature(fn).parameters
+        except (TypeError, ValueError):
+            params = {}
+        fwd_kwargs = {}
+        if "return_mtp" in params:
+            fwd_kwargs["return_mtp"] = False
+        if "return_hidden" in params:
+            fwd_kwargs["return_hidden"] = False
+        out = model(tb_pair, **fwd_kwargs) if fwd_kwargs else model(tb_pair.input_ids)
+        logits = out.logits if hasattr(out, "logits") else out
+        sum_all, _, mean_all = sequence_logprobs(logits, tb_pair.input_ids, tb_pair.loss_mask)
 
-    out_r = model(tb_r.input_ids)
-    logits_r = out_r.logits if hasattr(out_r, "logits") else out_r
-    sum_r, len_r, mean_r = sequence_logprobs(logits_r, tb_r.input_ids, tb_r.loss_mask)
+    sum_c, sum_r = sum_all[:n_pairs], sum_all[n_pairs:]
+    mean_c, mean_r = mean_all[:n_pairs], mean_all[n_pairs:]
 
     if objective == "orpo":
-        sft, _ = sft_loss(logits_c, tb_c)
+        if tb_pair._active_target_row_counts_host is not None:
+            chosen_tokens = float(max(1, sum(tb_pair._active_target_row_counts_host[:n_pairs])))
+            sft = -sum_c.sum() / chosen_tokens
+        else:
+            raw_tok_c = tb_pair.loss_mask[:n_pairs, 1:].to(sum_c.dtype).sum().clamp(min=1.0)
+            sft = -sum_c.sum() / raw_tok_c
         return orpo_loss(sft, mean_c, mean_r, lambda_or=lambda_or)
     if objective == "simpo":
         return simpo_loss(mean_c, mean_r, beta=beta if beta != 0.1 else 2.0, gamma=gamma)

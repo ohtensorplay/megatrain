@@ -138,17 +138,29 @@ def _split_last_dim(tensor: tp.Tensor, sizes: Sequence[int]) -> tuple[tp.Tensor,
     return tuple(out)
 
 
+_MAX_FUSED_BASE_CAT_ELEMENTS = 4_000_000
+
+
 def _fused_multi_linear(
     x: tp.Tensor,
     projs: tuple[nn.Module, ...],
 ) -> tuple[tp.Tensor, ...] | None:
-    """Horizontally fuse sibling linear / LoRA(Linear|NF4Linear) projections on shared ``x``."""
+    """Horizontally fuse sibling linear / LoRA(Linear|NF4Linear) projections on shared ``x``.
+
+    Concatenates small base weights (<= 4M elements, e.g. GDN ``in_proj_b`` +
+    ``in_proj_a``) into a single GEMM while keeping large base weights (e.g.
+    27B MLP ``gate_proj`` + ``up_proj``) separate to avoid copying hundreds of
+    MB on every forward/checkpoint-recompute, while always fusing the low-rank
+    LoRA-A projection (and equal-width LoRA-B via ``bmm``).
+    """
     from ..lora.base import LoRALinear
     from ..lora.qlora import NF4Linear, _is_tracing_or_compiling
 
     raw_projs = tuple(_unwrap_module_proxy(p) for p in projs)
 
     if all(type(rp) is nn.Linear and rp.bias is None for rp in raw_projs):
+        if sum(int(rp.weight.numel()) for rp in raw_projs) > _MAX_FUSED_BASE_CAT_ELEMENTS:
+            return None
         w_cat = tp.cat([p.weight for p in projs], dim=0)
         sizes = [int(rp.weight.shape[0]) for rp in raw_projs]
         return _split_last_dim(F.linear(x, w_cat), sizes)
@@ -167,8 +179,11 @@ def _fused_multi_linear(
     ranks = [int(rp.lora_A.shape[0]) for rp in raw_projs]
 
     if all(type(rb) is nn.Linear for rb in raw_bases):
-        w_cat = tp.cat([b.weight for b in bases], dim=0)
-        base_outs = _split_last_dim(F.linear(x, w_cat), sizes)
+        if sum(int(rb.weight.numel()) for rb in raw_bases) <= _MAX_FUSED_BASE_CAT_ELEMENTS:
+            w_cat = tp.cat([b.weight for b in bases], dim=0)
+            base_outs = _split_last_dim(F.linear(x, w_cat), sizes)
+        else:
+            base_outs = tuple(b(x) for b in bases)
     elif (
         _is_tracing_or_compiling(x)
         and all(isinstance(rb, NF4Linear) for rb in raw_bases)
@@ -200,7 +215,10 @@ def _fused_multi_linear(
 
     src = x if x.dtype == raw_projs[0].lora_A.dtype else x.to(raw_projs[0].lora_A.dtype)
     a_cat = tp.cat([p.lora_A for p in projs], dim=0)
-    lr_splits = _split_last_dim(F.linear(src, a_cat) * scaling0, ranks)
+    a_out = F.linear(src, a_cat)
+    if scaling0 != 1.0:
+        a_out = a_out * scaling0
+    lr_splits = _split_last_dim(a_out, ranks)
 
     if len(set(sizes)) == 1 and len(set(ranks)) == 1:
         lead = tuple(x.shape[:-1])
@@ -2062,10 +2080,18 @@ class GenericTrainingGatedDeltaNet(nn.Module):
     ) -> tp.Tensor | tuple[tp.Tensor, tuple[tp.Tensor, tp.Tensor]]:
         del rotary, position_ids
         batch, seq_len, _ = hidden.shape
-        mixed_qkv = self.in_proj_qkv(hidden)
-        z = self.in_proj_z(hidden)
-        b = self.in_proj_b(hidden)
-        a = self.in_proj_a(hidden)
+        fused_qkv_z = _fused_multi_linear(hidden, (self.in_proj_qkv, self.in_proj_z))
+        if fused_qkv_z is not None:
+            mixed_qkv, z = fused_qkv_z
+        else:
+            mixed_qkv = self.in_proj_qkv(hidden)
+            z = self.in_proj_z(hidden)
+        fused_ba = _fused_multi_linear(hidden, (self.in_proj_b, self.in_proj_a))
+        if fused_ba is not None:
+            b, a = fused_ba
+        else:
+            b = self.in_proj_b(hidden)
+            a = self.in_proj_a(hidden)
 
         # Unpack optional cached rolling conv state & recurrent GDN matrix S.
         prior_conv: tp.Tensor | None = None
@@ -2150,9 +2176,6 @@ class GenericTrainingGatedDeltaNet(nn.Module):
             m4 = active_f32.unsqueeze(-1).unsqueeze(-1)
             k = k * m4
             v = v * m4
-        if self.key_repeat > 1:
-            q = q.repeat_interleave(self.key_repeat, dim=2)
-            k = k.repeat_interleave(self.key_repeat, dim=2)
 
         log_decay = -tp.exp(self.A_log.float()).reshape(1, 1, -1) * F.softplus(
             a.float() + self.dt_bias.float().reshape(1, 1, -1)
@@ -2165,6 +2188,9 @@ class GenericTrainingGatedDeltaNet(nn.Module):
 
         next_state: tp.Tensor | None = None
         if seq_len == 1:
+            if self.key_repeat > 1:
+                q = q.repeat_interleave(self.key_repeat, dim=2)
+                k = k.repeat_interleave(self.key_repeat, dim=2)
             st0 = (
                 prior_state.to(dtype=tp.float32, device=q.device)
                 if prior_state is not None
@@ -2179,27 +2205,41 @@ class GenericTrainingGatedDeltaNet(nn.Module):
             )
             core = out_0.unsqueeze(1)
         elif use_chunked:
+            # Transpose before head-repeat so expand+reshape produces contiguous
+            # [B, H_v, L, D] in a single copy instead of repeat_interleave + transpose + reshape.
+            q_h = q.transpose(1, 2)
+            k_h = k.transpose(1, 2)
+            if self.key_repeat > 1:
+                q_h = (
+                    q_h.unsqueeze(2)
+                    .expand(batch, self.num_key_heads, self.key_repeat, seq_len, self.key_head_dim)
+                    .reshape(batch, self.num_value_heads, seq_len, self.key_head_dim)
+                )
+                k_h = (
+                    k_h.unsqueeze(2)
+                    .expand(batch, self.num_key_heads, self.key_repeat, seq_len, self.key_head_dim)
+                    .reshape(batch, self.num_value_heads, seq_len, self.key_head_dim)
+                )
+            res = chunk_gated_delta_rule(
+                q_h,
+                k_h,
+                v.transpose(1, 2),
+                log_decay.transpose(1, 2),
+                beta.transpose(1, 2),
+                scale=self.scale,
+                chunk_size=self.chunk_size,
+                initial_state=prior_state,
+                return_final_state=use_cache,
+            )
             if use_cache:
-                core, next_state = self._chunked_core(
-                    q,
-                    k,
-                    v,
-                    log_decay,
-                    beta,
-                    initial_state=prior_state,
-                    return_final_state=True,
-                )
+                core_h, next_state = res
+                core = core_h.transpose(1, 2)
             else:
-                core = self._chunked_core(
-                    q,
-                    k,
-                    v,
-                    log_decay,
-                    beta,
-                    initial_state=prior_state,
-                    return_final_state=False,
-                )
+                core = res.transpose(1, 2)
         else:
+            if self.key_repeat > 1:
+                q = q.repeat_interleave(self.key_repeat, dim=2)
+                k = k.repeat_interleave(self.key_repeat, dim=2)
             if use_cache:
                 core, next_state = self._recurrent_core(
                     q,
@@ -2799,7 +2839,15 @@ class GenericCausalLMForTraining(nn.Module):
             ):
                 input_ids = batch.input_ids
                 raw_mask = getattr(batch, "attention_mask", attention_mask)
-                is_unpadded = (raw_mask is None) or bool(getattr(batch, "all_attended", False))
+                is_unpadded = (
+                    (raw_mask is None)
+                    or bool(getattr(batch, "all_attended", False))
+                    or (
+                        not use_cache
+                        and past_key_values is None
+                        and bool(getattr(batch, "right_padded_only", False))
+                    )
+                )
             else:
                 input_ids = batch
                 raw_mask = attention_mask
@@ -2814,10 +2862,8 @@ class GenericCausalLMForTraining(nn.Module):
             )
             use_mtp = self.return_mtp if return_mtp is None else bool(return_mtp)
             needs_mask = (
-                raw_mask is not None
-                or placement is not None
+                (raw_mask is not None and not is_unpadded)
                 or use_mtp
-                or self.gradient_checkpointing
                 or any(
                     layer.self_attn is not None
                     and (
@@ -2827,15 +2873,13 @@ class GenericCausalLMForTraining(nn.Module):
                     for layer in self.layers
                 )
             )
-            if raw_mask is None:
-                mask = (
-                    tp.ones(
-                        (int(ids_in.shape[0]), past_len + seq_len),
-                        dtype=tp.long,
-                        device=ids_in.device,
-                    )
-                    if needs_mask
-                    else None
+            if not needs_mask:
+                mask = None
+            elif raw_mask is None:
+                mask = tp.ones(
+                    (int(ids_in.shape[0]), past_len + seq_len),
+                    dtype=tp.long,
+                    device=ids_in.device,
                 )
             else:
                 mask = (
@@ -2845,8 +2889,6 @@ class GenericCausalLMForTraining(nn.Module):
                 )
             can_slice_rope = (
                 position_ids is None
-                and placement is None
-                and not self.gradient_checkpointing
                 and not self.config.attn_temperature_tuning
                 and all(
                     layer.self_attn is None or isinstance(layer.self_attn, GenericTrainingAttention)
@@ -2876,14 +2918,22 @@ class GenericCausalLMForTraining(nn.Module):
 
         if placement is not None:
             unique_devs = dict.fromkeys(placement.devices)
-            mask_by_dev = {
-                str(d): (mask if mask.device == d else StagePlacement.move(mask, d))
-                for d in unique_devs
-            }
-            pos_by_dev = {
-                str(d): (pos_in if pos_in.device == d else StagePlacement.move(pos_in, d))
-                for d in unique_devs
-            }
+            mask_by_dev = (
+                {
+                    str(d): (mask if mask.device == d else StagePlacement.move(mask, d))
+                    for d in unique_devs
+                }
+                if mask is not None
+                else {str(d): None for d in unique_devs}
+            )
+            pos_by_dev = (
+                {
+                    str(d): (pos_in if pos_in.device == d else StagePlacement.move(pos_in, d))
+                    for d in unique_devs
+                }
+                if pos_in is not None
+                else {str(d): None for d in unique_devs}
+            )
         else:
             mask_by_dev = {}
             pos_by_dev = {}

@@ -403,7 +403,7 @@ def _invert_unit_lower_triangular(strict_lower):
         inv_22 = inv_pairs[..., 1, :, :]
         blk = strict_lower.reshape(*lead, n_pairs, 2, b, n_pairs, 2, b)
         a_21 = blk.diagonal(dim1=-6, dim2=-3)[..., 1, :, 0, :, :].movedim(-1, -3)
-        inv_21 = (inv_22 @ a_21) @ inv_11
+        inv_21 = a_21 if b == 1 else (inv_22 @ a_21) @ inv_11
         zeros = tp.zeros_like(inv_11)
         top = tp.cat((inv_11, zeros), dim=-1)
         bot = tp.cat((inv_21, inv_22), dim=-1)

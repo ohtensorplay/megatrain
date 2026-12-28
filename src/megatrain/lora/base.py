@@ -93,7 +93,9 @@ class LoRALinear(nn.Module):
         source = self.dropout(x) if self.dropout is not None else x
         if source.dtype != self.lora_A.dtype:
             source = source.to(self.lora_A.dtype)
-        low_rank = F.linear(source, self.lora_A) * self.scaling
+        low_rank = F.linear(source, self.lora_A)
+        if self.scaling != 1.0:
+            low_rank = low_rank * self.scaling
         return result + F.linear(low_rank, self.lora_B)
 
 

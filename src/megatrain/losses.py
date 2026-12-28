@@ -48,6 +48,90 @@ class TensorBatch:
         # without forcing a device sync.
         self.binary_mask = all(m == 0 or m == 1 for row in batch.loss_mask for m in row)
         self.all_attended = all(m != 0 for row in batch.attention_mask for m in row)
+        # Pure right-padding ([1..1, 0..0] per row, with loss_mask == 0 on pad
+        # tokens) is mathematically identical to unpadded causal attention and
+        # causal GatedDeltaNet on all real tokens and loss-masked gradients.
+        # Batches whose loss_mask has a different width (e.g. dLLM canvas masks)
+        # fall back cleanly to False.
+        right_padded_only = bool(batch.attention_mask) and (
+            len(batch.attention_mask) == len(batch.loss_mask)
+        )
+        if right_padded_only:
+            for attn_row, loss_row in zip(batch.attention_mask, batch.loss_mask, strict=True):
+                if len(attn_row) != len(loss_row):
+                    right_padded_only = False
+                    break
+                seen_pad = False
+                for a, m in zip(attn_row, loss_row, strict=True):
+                    if a == 0:
+                        seen_pad = True
+                        if m != 0:
+                            right_padded_only = False
+                            break
+                    elif seen_pad:
+                        right_padded_only = False
+                        break
+                if not right_padded_only:
+                    break
+        self.right_padded_only = right_padded_only
+
+        # Precompute flat shifted target indices on host (zero device sync) so
+        # fused head losses only project active supervised tokens through lm_head.
+        seq_len = len(batch.input_ids[0]) if batch.input_ids else 0
+        shift_len = max(0, seq_len - 1)
+        self._total_shifted_rows = len(batch.input_ids) * shift_len
+        aligned_rows = len(batch.input_ids) == len(batch.loss_mask) and all(
+            len(id_row) == seq_len and len(mask_row) == seq_len
+            for id_row, mask_row in zip(batch.input_ids, batch.loss_mask, strict=True)
+        )
+        if self.binary_mask and shift_len > 0 and aligned_rows:
+            active_idx: list[int] = []
+            active_ids: list[int] = []
+            row_counts: list[int] = []
+            for row_i, (id_row, mask_row) in enumerate(
+                zip(batch.input_ids, batch.loss_mask, strict=True)
+            ):
+                base = row_i * shift_len
+                cnt = 0
+                for col_i in range(shift_len):
+                    if mask_row[col_i + 1] != 0:
+                        active_idx.append(base + col_i)
+                        active_ids.append(id_row[col_i + 1])
+                        cnt += 1
+                row_counts.append(cnt)
+            self._active_target_indices_host: tuple[int, ...] | None = tuple(active_idx)
+            self._active_target_ids_host: tuple[int, ...] | None = tuple(active_ids)
+            self._active_target_row_counts_host: tuple[int, ...] | None = tuple(row_counts)
+        else:
+            self._active_target_indices_host = None
+            self._active_target_ids_host = None
+            self._active_target_row_counts_host = None
+        self._active_targets_cache: dict[str, tuple[tp.Tensor, tp.Tensor]] = {}
+
+    def active_targets(
+        self, device: str | tp.device | None = None
+    ) -> tuple[tp.Tensor, tp.Tensor, tuple[int, ...], int] | None:
+        """Return ``(active_idx, active_ids, row_counts, total_rows)`` with zero device sync."""
+        if (
+            self._active_target_indices_host is None
+            or self._active_target_ids_host is None
+            or self._active_target_row_counts_host is None
+        ):
+            return None
+        target_dev = self.input_ids.device if device is None else tp.device(device)
+        key = str(target_dev)
+        cached = self._active_targets_cache.get(key)
+        if cached is None:
+            idx_t = tp.tensor(self._active_target_indices_host, dtype=tp.long, device=target_dev)
+            ids_t = tp.tensor(self._active_target_ids_host, dtype=tp.long, device=target_dev)
+            cached = (idx_t, ids_t)
+            self._active_targets_cache[key] = cached
+        return (
+            cached[0],
+            cached[1],
+            self._active_target_row_counts_host,
+            self._total_shifted_rows,
+        )
 
 
 def token_logprobs(logits, input_ids):
@@ -262,6 +346,54 @@ def sft_loss(
     return loss, diag
 
 
+def _linear_cross_entropy_on_device(
+    rows: tp.Tensor,
+    head_weight: tp.Tensor,
+    targets: tp.Tensor,
+    *,
+    head_bias=None,
+    ignore_index: int = -100,
+    ce_chunk_tokens: int | None = None,
+) -> tp.Tensor:
+    """Run ``F.linear_cross_entropy(..., reduction='none')`` with 2-GPU guard and chunking."""
+
+    def _run_slice(r_slice: tp.Tensor, t_slice: tp.Tensor) -> tp.Tensor:
+        if getattr(r_slice.device, "type", None) == "cuda":
+            with tp.cuda.device(r_slice.device):
+                out = F.linear_cross_entropy(
+                    r_slice,
+                    head_weight,
+                    t_slice,
+                    linear_bias=head_bias,
+                    ignore_index=ignore_index,
+                    reduction="none",
+                )
+            if out.requires_grad:
+                dev = r_slice.device
+                out.register_hook(lambda g, _d=dev: (tp.cuda.set_device(_d), g)[1])
+            return out
+        return F.linear_cross_entropy(
+            r_slice,
+            head_weight,
+            t_slice,
+            linear_bias=head_bias,
+            ignore_index=ignore_index,
+            reduction="none",
+        )
+
+    n_rows = int(rows.shape[0])
+    if ce_chunk_tokens is not None and ce_chunk_tokens > 0 and n_rows > ce_chunk_tokens:
+        pieces = [
+            _run_slice(
+                rows[start : start + ce_chunk_tokens],
+                targets[start : start + ce_chunk_tokens],
+            )
+            for start in range(0, n_rows, ce_chunk_tokens)
+        ]
+        return tp.cat(pieces, dim=0)
+    return _run_slice(rows, targets)
+
+
 def sft_loss_with_head(
     hidden,
     batch: TensorBatch,
@@ -275,6 +407,7 @@ def sft_loss_with_head(
     mtp_hidden=None,
     mtp_logits=None,
     mtp_loss_coef: float = 0.0,
+    ce_chunk_tokens: int | None = None,
 ):
     """Next-token CE whose projection never materializes its logits.
 
@@ -284,6 +417,11 @@ def sft_loss_with_head(
     by the matmul and are then reused by the loss backward as its own gradient
     buffer. Nothing keeps a second full-size tensor, so a bf16 step pays for
     one logits buffer instead of three (plus the fp32 loss workspace).
+
+    For binary masks on :class:`TensorBatch`, only active supervised tokens
+    (``loss_mask[:, 1:] == 1``) are projected through ``head_weight``, skipping
+    prompt and padding tokens with zero device synchronization and identical
+    gradients.
 
     Args:
         hidden: ``[B, L, hidden]`` states feeding the output projection.
@@ -322,6 +460,7 @@ def sft_loss_with_head(
             distill_coef=distill_coef,
             kl_type=kl_type,
             label_smoothing=label_smoothing,
+            ce_chunk_tokens=ce_chunk_tokens,
         )
         return _add_mtp_loss_terms(
             main_loss,
@@ -350,34 +489,68 @@ def sft_loss_with_head(
         return sft_loss(logits, batch, label_smoothing=label_smoothing)
 
     vocab = head_weight.shape[0]
+    active_info = (
+        batch.active_targets(device=hidden.device)
+        if _binary_mask(batch) and hasattr(batch, "active_targets")
+        else None
+    )
+    if active_info is not None:
+        active_idx, active_ids, _, total_rows = active_info
+        n_active = int(active_idx.shape[0])
+        if n_active == 0:
+            zero = hidden.sum() * 0.0
+            zero_tok = tp.zeros((), dtype=batch.loss_mask.dtype, device=hidden.device)
+            return zero, {"ce": zero.detach(), "tokens": zero_tok, "vocab": vocab}
+        dev_ctx = (
+            tp.cuda.device(hidden.device)
+            if getattr(hidden.device, "type", None) == "cuda"
+            else None
+        )
+        if dev_ctx is not None:
+            dev_ctx.__enter__()
+        try:
+            all_rows = hidden[:, :-1, :].reshape(-1, hidden.shape[-1])
+            if n_active < total_rows:
+                rows = all_rows.index_select(0, active_idx)
+                targets = active_ids
+            else:
+                rows = all_rows
+                targets = batch.input_ids[:, 1:].reshape(-1)
+                if targets.device != rows.device:
+                    targets = targets.to(rows.device)
+            token_ce = _linear_cross_entropy_on_device(
+                rows,
+                head_weight,
+                targets,
+                head_bias=head_bias,
+                ignore_index=-100,
+                ce_chunk_tokens=ce_chunk_tokens,
+            )
+            ce = token_ce.sum() / float(n_active)
+            tokens_t = tp.tensor(
+                float(n_active), dtype=batch.loss_mask.dtype, device=token_ce.device
+            )
+            return ce, {"ce": ce.detach(), "tokens": tokens_t, "vocab": vocab}
+        finally:
+            if dev_ctx is not None:
+                dev_ctx.__exit__(None, None, None)
+
     ids = batch.input_ids[:, 1:].reshape(-1)
     mask = batch.loss_mask[:, 1:].reshape(-1)
     # -100 is outside the vocabulary, so it can only come from this masking.
     targets = ids.masked_fill(mask == 0, -100)
     rows = hidden[:, :-1, :].reshape(-1, hidden.shape[-1])
-    if getattr(rows.device, "type", None) == "cuda":
-        with tp.cuda.device(rows.device):
-            token_ce = F.linear_cross_entropy(
-                rows,
-                head_weight,
-                targets,
-                linear_bias=head_bias,
-                ignore_index=-100,
-                reduction="none",
-            )
-        if token_ce.requires_grad:
-            dev = rows.device
-            token_ce.register_hook(lambda g, _d=dev: (tp.cuda.set_device(_d), g)[1])
-    else:
-        token_ce = F.linear_cross_entropy(
-            rows,
-            head_weight,
-            targets,
-            linear_bias=head_bias,
-            ignore_index=-100,
-            reduction="none",
-        )
-    keep = mask.to(token_ce.dtype)
+    if targets.device != rows.device:
+        targets = targets.to(rows.device)
+    token_ce = _linear_cross_entropy_on_device(
+        rows,
+        head_weight,
+        targets,
+        head_bias=head_bias,
+        ignore_index=-100,
+        ce_chunk_tokens=ce_chunk_tokens,
+    )
+    keep = mask.to(device=token_ce.device, dtype=token_ce.dtype)
     denom = keep.sum().clamp(min=1.0)
     ce = token_ce.sum() / denom
     return ce, {"ce": ce.detach(), "tokens": keep.sum().detach(), "vocab": vocab}

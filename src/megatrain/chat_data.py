@@ -164,6 +164,56 @@ def collate_preferences(samples: Sequence[PreferenceSample]) -> PreferenceBatch:
     )
 
 
+def collate_preferences_paired(samples: Sequence[PreferenceSample]) -> TrainBatch:
+    """Collate ``[chosen_0..B-1, rejected_0..B-1]`` into ONE right-padded ``TrainBatch``.
+
+    Running chosen and rejected together in a single ``2 * B`` forward/backward
+    halves weight-streaming HBM reads and preserves exact per-sequence ``loss_mask``
+    parity under causal attention and GatedDeltaNet.
+    """
+    if not samples:
+        raise ValueError("cannot collate empty preference samples")
+    combined = [s.chosen for s in samples] + [s.rejected for s in samples]
+    return collate(combined)
+
+
+def concat_preference_batch(batch: PreferenceBatch) -> TrainBatch:
+    """Concatenate an existing :class:`PreferenceBatch` into a single ``2 * B`` ``TrainBatch``."""
+    max_len = max(batch.chosen.max_len, batch.rejected.max_len)
+
+    def _pad_rows(
+        tb: TrainBatch,
+    ) -> tuple[list[list[int]], list[list[int]], list[list[int]], list[list[int]]]:
+        pad = max_len - tb.max_len
+        if pad == 0:
+            return (
+                [list(r) for r in tb.input_ids],
+                [list(r) for r in tb.attention_mask],
+                [list(r) for r in tb.loss_mask],
+                [list(r) for r in tb.position_ids],
+            )
+        zeros = [0] * pad
+        return (
+            [list(r) + zeros for r in tb.input_ids],
+            [list(r) + zeros for r in tb.attention_mask],
+            [list(r) + zeros for r in tb.loss_mask],
+            [list(r) + zeros for r in tb.position_ids],
+        )
+
+    c_ids, c_attn, c_loss, c_pos = _pad_rows(batch.chosen)
+    r_ids, r_attn, r_loss, r_pos = _pad_rows(batch.rejected)
+    c_off = batch.chosen.cu_seqlens[-1]
+    cu_seqlens = list(batch.chosen.cu_seqlens) + [c_off + n for n in batch.rejected.cu_seqlens[1:]]
+    return TrainBatch(
+        input_ids=c_ids + r_ids,
+        attention_mask=c_attn + r_attn,
+        loss_mask=c_loss + r_loss,
+        position_ids=c_pos + r_pos,
+        cu_seqlens=cu_seqlens,
+        max_len=max_len,
+    )
+
+
 def verify_inference_token_parity(
     messages: Sequence[Mapping[str, Any]],
     engine: ChatTemplateEngine,
@@ -208,6 +258,8 @@ __all__ = [
     "alpaca_to_messages",
     "chat_template_manifest_payload",
     "collate_preferences",
+    "collate_preferences_paired",
+    "concat_preference_batch",
     "encode_chat_sample",
     "encode_preference_sample",
     "iter_chat_jsonl",
