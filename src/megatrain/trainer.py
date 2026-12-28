@@ -98,6 +98,81 @@ def _materialize_scalars(pending: list[tuple[str, Any]]) -> dict[str, float]:
     return out
 
 
+class _StepMetrics(dict):
+    """Metrics dict deferring CUDA scalar D2H reads until a scalar metric is read.
+
+    Preserves standard ``dict[str, float]`` semantics while avoiding a
+    synchronous device-to-host stall at the end of ``train_step()`` when the
+    caller reads metrics after step timing or only every N steps.
+    """
+
+    __slots__ = ("_pending",)
+
+    def __init__(self, eager: dict[str, float], pending: list[tuple[str, Any]]) -> None:
+        super().__init__(eager)
+        self._pending: list[tuple[str, Any]] | None = pending if pending else None
+
+    def _materialize(self) -> None:
+        pending = self._pending
+        if pending is None:
+            return
+        self._pending = None
+        super().update(_materialize_scalars(pending))
+
+    def __getitem__(self, key: str) -> float:
+        if self._pending is not None and not super().__contains__(key):
+            self._materialize()
+        return super().__getitem__(key)
+
+    def get(self, key: str, default: Any = None) -> Any:
+        if self._pending is not None and not super().__contains__(key):
+            self._materialize()
+        return super().get(key, default)
+
+    def __contains__(self, key: object) -> bool:
+        if super().__contains__(key):
+            return True
+        if self._pending is not None:
+            return any(k == key for k, _ in self._pending)
+        return False
+
+    def __len__(self) -> int:
+        if self._pending is None:
+            return super().__len__()
+        keys = set(super().keys())
+        for k, _ in self._pending:
+            keys.add(k)
+        return len(keys)
+
+    def __iter__(self):
+        self._materialize()
+        return super().__iter__()
+
+    def keys(self):
+        self._materialize()
+        return super().keys()
+
+    def values(self):
+        self._materialize()
+        return super().values()
+
+    def items(self):
+        self._materialize()
+        return super().items()
+
+    def copy(self) -> dict[str, float]:
+        self._materialize()
+        return dict(super().items())
+
+    def __repr__(self) -> str:
+        self._materialize()
+        return super().__repr__()
+
+    def __eq__(self, other: object) -> bool:
+        self._materialize()
+        return super().__eq__(other)
+
+
 def _digest(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
@@ -194,6 +269,8 @@ class BaseTrainer:
         self._device_type = (
             "cuda" if str(self.config.device).startswith("cuda") else str(self.config.device)
         )
+        self._target_device = tp.device(self.config.device)
+        self._grads_cleared = False
         self.aux_models: dict[str, Any] = {
             name: prepare_aux_module(spec, self.config.device)
             for name, spec in (aux_models or {}).items()
@@ -242,6 +319,7 @@ class BaseTrainer:
         )
         if self.config.zero_optimizer:
             self.optimizer = self._shard_optimizer(self.optimizer, params)
+        self._opt_params = [p for group in self.optimizer.param_groups for p in group["params"]]
         self.step_count = 0
         self._amp_enabled = bool(self.config.amp) and self._device_type != "cpu"
         self._amp_dtype = getattr(tp, self.config.amp_dtype) if self._amp_enabled else None
@@ -985,6 +1063,13 @@ class BaseTrainer:
             metrics["train/scale"] = float(self.scaler.get_scale())
         return metrics
 
+    def _zero_grad_if_needed(self) -> None:
+        if self._grads_cleared and all(p.grad is None for p in self._opt_params):
+            self._grads_cleared = False
+            return
+        self.optimizer.zero_grad(set_to_none=True)
+        self._grads_cleared = False
+
     def _train_step_adapted(
         self,
         batch: Any,
@@ -999,13 +1084,14 @@ class BaseTrainer:
 
         cfg = self.config
         device = cfg.device
-        self.optimizer.zero_grad(set_to_none=True)
+        self._zero_grad_if_needed()
 
         if cfg.gradient_accumulation_steps == 1:
             # Fast-path single-microbatch step: skip batch_size/slice/loss_weight,
             # avoid loss * 1.0 autograd node, skip autocast(enabled=False), and
             # defer all scalar metric reads until after optimizer.step().
-            micro = adapter.to_device(batch, device)
+            target_dev = self._target_device if isinstance(adapter, DictBatchAdapter) else device
+            micro = adapter.to_device(batch, target_dev)
             if self.prepare_batch is not None:
                 micro = self.prepare_batch(micro, self.aux_models)
             if self._amp_enabled:
@@ -1041,22 +1127,41 @@ class BaseTrainer:
                 if self.ema is not None:
                     self.ema.update(self.policy)
                 self.optimizer.zero_grad(set_to_none=True)
+                self._grads_cleared = True
                 self.step_count += 1
+
+            loss_det = loss.detach() if hasattr(loss, "detach") else loss
+            if self._device_type == "cuda":
+                eager: dict[str, float] = {"train/step": float(self.step_count)}
+                if self._scaler_enabled:
+                    eager["train/scale"] = float(self.scaler.get_scale())
+                pending: list[tuple[str, Any]] = [("train/loss", loss_det)]
+                if diag:
+                    for key, value in diag.items():
+                        pending.append(
+                            (f"train/{key}", value.detach() if hasattr(value, "detach") else value)
+                        )
+                if grad_norm is not None:
+                    pending.append(
+                        (
+                            "train/grad_norm",
+                            grad_norm.detach() if hasattr(grad_norm, "detach") else grad_norm,
+                        )
+                    )
+                return _StepMetrics(eager, pending)
 
             if not diag and grad_norm is None:
                 metrics = {
-                    "train/loss": _as_float(loss),
+                    "train/loss": _as_float(loss_det),
                     "train/step": float(self.step_count),
                 }
             else:
-                pending: list[tuple[str, Any]] = [
-                    ("train/loss", loss.detach() if hasattr(loss, "detach") else loss)
-                ]
+                pending_cpu: list[tuple[str, Any]] = [("train/loss", loss_det)]
                 for key, value in diag.items():
-                    pending.append((f"train/{key}", value))
+                    pending_cpu.append((f"train/{key}", value))
                 if grad_norm is not None:
-                    pending.append(("train/grad_norm", grad_norm))
-                metrics = _materialize_scalars(pending)
+                    pending_cpu.append(("train/grad_norm", grad_norm))
+                metrics = _materialize_scalars(pending_cpu)
                 metrics["train/step"] = float(self.step_count)
             if self._scaler_enabled:
                 metrics["train/scale"] = float(self.scaler.get_scale())

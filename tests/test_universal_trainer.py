@@ -195,3 +195,20 @@ def test_trainer_config_compile_mode_and_adapter_fast_paths() -> None:
     assert abs(r1["train/loss"] - r2["train/loss"]) < 1e-6
     assert abs(r1["train/mse"] - r1["train/loss"]) < 1e-6
     assert float((m1.weight - m2.weight).abs().max().item()) < 1e-6
+
+
+def test_deferred_step_metrics_dict_contract() -> None:
+    from megatrain.trainer import _StepMetrics
+
+    t_loss = tp.tensor(1.5, dtype=tp.float32)
+    t_aux = tp.tensor(0.25, dtype=tp.float32)
+    m = _StepMetrics({"train/step": 1.0}, [("train/loss", t_loss), ("train/aux", t_aux)])
+    assert isinstance(m, dict)
+    assert "train/step" in m and "train/loss" in m and "train/aux" in m
+    assert len(m) == 3
+    assert m["train/step"] == 1.0
+    assert abs(m["train/loss"] - 1.5) < 1e-6
+    assert abs(m.get("train/aux", 0.0) - 0.25) < 1e-6
+    copied = m.copy()
+    assert type(copied) is dict
+    assert copied == {"train/step": 1.0, "train/loss": 1.5, "train/aux": 0.25}

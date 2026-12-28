@@ -53,6 +53,7 @@ class DictBatchAdapter:
         self.batch_size_key = batch_size_key
         self.weight_key = weight_key
         self.non_blocking = non_blocking
+        self._device_cache: dict[Any, Any] = {}
 
     def batch_size(self, batch: Mapping[str, Any]) -> int:
         if self.batch_size_key is not None:
@@ -85,24 +86,27 @@ class DictBatchAdapter:
                 out[key] = val
         return out
 
-    def to_device(self, batch: Mapping[str, Any], device: str) -> dict[str, Any]:
-        target = tp.device(device)
-        all_placed = True
+    def to_device(self, batch: Mapping[str, Any], device: Any) -> dict[str, Any]:
+        if isinstance(device, tp.device):
+            target = device
+        else:
+            target = self._device_cache.get(device)
+            if target is None:
+                target = tp.device(device)
+                self._device_cache[device] = target
+        tensor_cls = tp.Tensor
         for val in batch.values():
-            if isinstance(val, tp.Tensor) and val.device != target:
-                all_placed = False
-                break
-        if all_placed:
-            return batch if isinstance(batch, dict) else dict(batch)
-        nb = self.non_blocking
-        return {
-            key: (
-                val.to(target, non_blocking=nb)
-                if isinstance(val, tp.Tensor) and val.device != target
-                else val
-            )
-            for key, val in batch.items()
-        }
+            if isinstance(val, tensor_cls) and val.device != target:
+                nb = self.non_blocking
+                return {
+                    key: (
+                        v.to(target, non_blocking=nb)
+                        if isinstance(v, tensor_cls) and v.device != target
+                        else v
+                    )
+                    for key, v in batch.items()
+                }
+        return batch if isinstance(batch, dict) else dict(batch)
 
     def loss_weight(self, micro_batch: Mapping[str, Any]) -> float:
         if self.weight_key is not None and self.weight_key in micro_batch:
