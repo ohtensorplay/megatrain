@@ -129,6 +129,15 @@ def _unwrap_module_proxy(mod: Any) -> Any:
     return mod
 
 
+def _split_last_dim(tensor: tp.Tensor, sizes: Sequence[int]) -> tuple[tp.Tensor, ...]:
+    out: list[tp.Tensor] = []
+    offset = 0
+    for size in sizes:
+        out.append(tensor.narrow(-1, offset, size))
+        offset += size
+    return tuple(out)
+
+
 def _fused_multi_linear(
     x: tp.Tensor,
     projs: tuple[nn.Module, ...],
@@ -142,7 +151,7 @@ def _fused_multi_linear(
     if all(type(rp) is nn.Linear and rp.bias is None for rp in raw_projs):
         w_cat = tp.cat([p.weight for p in projs], dim=0)
         sizes = [int(rp.weight.shape[0]) for rp in raw_projs]
-        return tuple(F.linear(x, w_cat).split(sizes, dim=-1))
+        return _split_last_dim(F.linear(x, w_cat), sizes)
 
     if not all(isinstance(rp, LoRALinear) and rp.dropout is None for rp in raw_projs):
         return None
@@ -159,7 +168,7 @@ def _fused_multi_linear(
 
     if all(type(rb) is nn.Linear for rb in raw_bases):
         w_cat = tp.cat([b.weight for b in bases], dim=0)
-        base_outs = F.linear(x, w_cat).split(sizes, dim=-1)
+        base_outs = _split_last_dim(F.linear(x, w_cat), sizes)
     elif (
         _is_tracing_or_compiling(x)
         and all(isinstance(rb, NF4Linear) for rb in raw_bases)
@@ -185,13 +194,13 @@ def _fused_multi_linear(
         w_cat = (values * absmax.unsqueeze(-1)).reshape(total_rows, cols)
         if w_cat.dtype != x.dtype:
             w_cat = w_cat.to(x.dtype)
-        base_outs = F.linear(x, w_cat).split(sizes, dim=-1)
+        base_outs = _split_last_dim(F.linear(x, w_cat), sizes)
     else:
         return None
 
     src = x if x.dtype == raw_projs[0].lora_A.dtype else x.to(raw_projs[0].lora_A.dtype)
     a_cat = tp.cat([p.lora_A for p in projs], dim=0)
-    lr_splits = (F.linear(src, a_cat) * scaling0).split(ranks, dim=-1)
+    lr_splits = _split_last_dim(F.linear(src, a_cat) * scaling0, ranks)
 
     if len(set(sizes)) == 1 and len(set(ranks)) == 1:
         lead = tuple(x.shape[:-1])
