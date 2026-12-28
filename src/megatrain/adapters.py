@@ -86,13 +86,23 @@ class DictBatchAdapter:
         return out
 
     def to_device(self, batch: Mapping[str, Any], device: str) -> dict[str, Any]:
-        out: dict[str, Any] = {}
-        for key, val in batch.items():
-            if isinstance(val, tp.Tensor):
-                out[key] = val.to(device, non_blocking=self.non_blocking)
-            else:
-                out[key] = val
-        return out
+        target = tp.device(device)
+        all_placed = True
+        for val in batch.values():
+            if isinstance(val, tp.Tensor) and val.device != target:
+                all_placed = False
+                break
+        if all_placed:
+            return batch if isinstance(batch, dict) else dict(batch)
+        nb = self.non_blocking
+        return {
+            key: (
+                val.to(target, non_blocking=nb)
+                if isinstance(val, tp.Tensor) and val.device != target
+                else val
+            )
+            for key, val in batch.items()
+        }
 
     def loss_weight(self, micro_batch: Mapping[str, Any]) -> float:
         if self.weight_key is not None and self.weight_key in micro_batch:
@@ -141,6 +151,7 @@ class EMAHelper:
         self.decay = float(decay)
         self.warmup_steps = int(warmup_steps)
         self._updates = 0
+        self._ema_primed = False
         self._averaged = AveragedModel(
             model,
             device=device,
@@ -160,10 +171,12 @@ class EMAHelper:
             for ep, mp in zip(self.module.parameters(), model.parameters(), strict=True):
                 ep.copy_(mp.detach().to(device=ep.device, dtype=ep.dtype))
             self._averaged.n_averaged.fill_(self._updates)
+            self._ema_primed = True
         else:
             # Ensure EMA applies lerp immediately rather than overwriting on step 1
-            if int(self._averaged.n_averaged.item()) == 0:
+            if not self._ema_primed:
                 self._averaged.n_averaged.fill_(1)
+                self._ema_primed = True
             self._averaged.update_parameters(model)
         for eb, mb in zip(self.module.buffers(), model.buffers(), strict=True):
             eb.copy_(mb.detach().to(device=eb.device, dtype=eb.dtype))
@@ -184,6 +197,7 @@ class EMAHelper:
             # Backward-compatible load of raw model state_dict
             self.module.load_state_dict(dict(state))
             self._averaged.n_averaged.fill_(1)
+        self._ema_primed = True
 
 
 def prepare_aux_module(spec: AuxModuleSpec | Any, device: str) -> Any:

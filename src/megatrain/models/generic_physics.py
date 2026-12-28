@@ -84,45 +84,68 @@ def physics_field_loss(
     Compatible directly with :meth:`megatrain.BaseTrainer.train_step` when paired
     with :class:`PhysicsFieldBatchAdapter` and :func:`physics_operator_forward`.
     """
+    dev = pred.device
     work_dtype = tp.float64 if pred.dtype == tp.float64 else tp.float32
-    p = pred.to(work_dtype)
-    tgt = batch.target_fields.to(device=pred.device, dtype=work_dtype)
-    pm = batch.point_mask.to(device=pred.device, dtype=work_dtype).unsqueeze(-1)
+    p = pred if pred.dtype == work_dtype else pred.to(work_dtype)
+    tgt = (
+        batch.target_fields
+        if batch.target_fields.device == dev and batch.target_fields.dtype == work_dtype
+        else batch.target_fields.to(device=dev, dtype=work_dtype)
+    )
+    p_valid = (
+        batch.point_mask
+        if batch.point_mask.device == dev and batch.point_mask.dtype == work_dtype
+        else batch.point_mask.to(device=dev, dtype=work_dtype)
+    )
+    pm = p_valid.unsqueeze(-1)
     diff = (p - tgt) * pm
-    tgt_masked = tgt * pm
+    diff_sq = diff.square()
+    diff_sq_per_sample = diff_sq.sum(dim=(1, 2))
+    err_norm = diff_sq_per_sample.sqrt()
 
-    err_norm = diff.square().sum(dim=(1, 2)).sqrt()
+    tgt_masked = tgt * pm
     ref_norm = tgt_masked.square().sum(dim=(1, 2)).sqrt().clamp(min=eps)
     rel_l2_per_sample = err_norm / ref_norm
 
     if batch.weights is not None:
-        w = batch.weights.to(device=pred.device, dtype=work_dtype)
+        w = (
+            batch.weights
+            if batch.weights.device == dev and batch.weights.dtype == work_dtype
+            else batch.weights.to(device=dev, dtype=work_dtype)
+        )
         rel_l2 = (rel_l2_per_sample * w).sum() / w.sum().clamp(min=eps)
     else:
         rel_l2 = rel_l2_per_sample.mean()
 
-    denom_pts = (pm.sum() * max(1, int(pred.shape[-1]))).clamp(min=1.0)
-    mse = diff.square().sum() / denom_pts
+    pm_sum = p_valid.sum()
+    n_channels = max(1, int(pred.shape[-1]))
+    denom_pts = (pm_sum * n_channels).clamp(min=1.0)
+    mse = diff_sq_per_sample.sum() / denom_pts
 
-    total = float(rel_l2_weight) * rel_l2
+    rel_w = float(rel_l2_weight)
+    total = rel_l2 if rel_w == 1.0 else rel_w * rel_l2
     if mse_weight > 0.0:
         total = total + float(mse_weight) * mse
 
-    boundary_mse = tp.zeros((), device=pred.device, dtype=work_dtype)
     if boundary_weight > 0.0 and batch.boundary_mask is not None:
-        b_valid = batch.boundary_mask.to(device=pred.device, dtype=work_dtype)
-        p_valid = batch.point_mask.to(device=pred.device, dtype=work_dtype)
-        bm = (b_valid * p_valid).unsqueeze(-1)
-        b_diff = (p - tgt) * bm
-        b_denom = (bm.sum() * max(1, int(pred.shape[-1]))).clamp(min=1.0)
-        boundary_mse = b_diff.square().sum() / b_denom
+        b_valid = (
+            batch.boundary_mask
+            if batch.boundary_mask.device == dev and batch.boundary_mask.dtype == work_dtype
+            else batch.boundary_mask.to(device=dev, dtype=work_dtype)
+        )
+        bm = b_valid * p_valid
+        b_denom = (bm.sum() * n_channels).clamp(min=1.0)
+        boundary_mse = (diff_sq * b_valid.square().unsqueeze(-1)).sum() / b_denom
         total = total + float(boundary_weight) * boundary_mse
+    else:
+        boundary_mse = tp.zeros((), device=dev, dtype=work_dtype)
 
+    active_ratio = pm_sum / max(1, p_valid.numel())
     return total, {
         "physics/rel_l2": rel_l2.detach(),
         "physics/mse": mse.detach(),
         "physics/boundary_mse": boundary_mse.detach(),
-        "physics/active_point_ratio": batch.point_mask.float().mean().detach(),
+        "physics/active_point_ratio": active_ratio.detach(),
     }
 
 
@@ -168,25 +191,71 @@ class PhysicsFieldBatchAdapter(BatchAdapter):
         )
 
     def to_device(self, batch: PhysicsFieldBatch, device: str) -> PhysicsFieldBatch:
+        target = tp.device(device)
+        if (
+            batch.coords.device == target
+            and batch.features.device == target
+            and batch.target_fields.device == target
+            and batch.point_mask.device == target
+            and (batch.boundary_mask is None or batch.boundary_mask.device == target)
+            and (batch.physics_prompt is None or batch.physics_prompt.device == target)
+            and (batch.t is None or batch.t.device == target)
+            and (batch.weights is None or batch.weights.device == target)
+        ):
+            return batch
         nb = self.non_blocking
         return PhysicsFieldBatch(
-            coords=batch.coords.to(device, non_blocking=nb),
-            features=batch.features.to(device, non_blocking=nb),
-            target_fields=batch.target_fields.to(device, non_blocking=nb),
-            point_mask=batch.point_mask.to(device, non_blocking=nb),
+            coords=(
+                batch.coords
+                if batch.coords.device == target
+                else batch.coords.to(target, non_blocking=nb)
+            ),
+            features=(
+                batch.features
+                if batch.features.device == target
+                else batch.features.to(target, non_blocking=nb)
+            ),
+            target_fields=(
+                batch.target_fields
+                if batch.target_fields.device == target
+                else batch.target_fields.to(target, non_blocking=nb)
+            ),
+            point_mask=(
+                batch.point_mask
+                if batch.point_mask.device == target
+                else batch.point_mask.to(target, non_blocking=nb)
+            ),
             boundary_mask=(
-                batch.boundary_mask.to(device, non_blocking=nb)
-                if batch.boundary_mask is not None
-                else None
+                None
+                if batch.boundary_mask is None
+                else (
+                    batch.boundary_mask
+                    if batch.boundary_mask.device == target
+                    else batch.boundary_mask.to(target, non_blocking=nb)
+                )
             ),
             physics_prompt=(
-                batch.physics_prompt.to(device, non_blocking=nb)
-                if batch.physics_prompt is not None
-                else None
+                None
+                if batch.physics_prompt is None
+                else (
+                    batch.physics_prompt
+                    if batch.physics_prompt.device == target
+                    else batch.physics_prompt.to(target, non_blocking=nb)
+                )
             ),
-            t=batch.t.to(device, non_blocking=nb) if batch.t is not None else None,
+            t=(
+                None
+                if batch.t is None
+                else (batch.t if batch.t.device == target else batch.t.to(target, non_blocking=nb))
+            ),
             weights=(
-                batch.weights.to(device, non_blocking=nb) if batch.weights is not None else None
+                None
+                if batch.weights is None
+                else (
+                    batch.weights
+                    if batch.weights.device == target
+                    else batch.weights.to(target, non_blocking=nb)
+                )
             ),
             domain_ids=batch.domain_ids,
             point_counts=batch.point_counts,

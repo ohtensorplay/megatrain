@@ -121,14 +121,53 @@ class ActionChunkBatchAdapter(BatchAdapter):
         )
 
     def to_device(self, batch: ActionChunkBatch, device: str) -> ActionChunkBatch:
+        target = tp.device(device)
+        if (
+            batch.proprio.device == target
+            and batch.actions.device == target
+            and batch.action_mask.device == target
+            and batch.embodiment_idx.device == target
+            and (batch.text_context is None or batch.text_context.device == target)
+            and (batch.pixel_values is None or batch.pixel_values.device == target)
+            and (batch.weights is None or batch.weights.device == target)
+        ):
+            return batch
         return ActionChunkBatch(
-            proprio=batch.proprio.to(device),
-            actions=batch.actions.to(device),
-            action_mask=batch.action_mask.to(device),
-            embodiment_idx=batch.embodiment_idx.to(device),
-            text_context=batch.text_context.to(device) if batch.text_context is not None else None,
-            pixel_values=batch.pixel_values.to(device) if batch.pixel_values is not None else None,
-            weights=batch.weights.to(device) if batch.weights is not None else None,
+            proprio=batch.proprio if batch.proprio.device == target else batch.proprio.to(target),
+            actions=batch.actions if batch.actions.device == target else batch.actions.to(target),
+            action_mask=(
+                batch.action_mask
+                if batch.action_mask.device == target
+                else batch.action_mask.to(target)
+            ),
+            embodiment_idx=(
+                batch.embodiment_idx
+                if batch.embodiment_idx.device == target
+                else batch.embodiment_idx.to(target)
+            ),
+            text_context=(
+                None
+                if batch.text_context is None
+                else (
+                    batch.text_context
+                    if batch.text_context.device == target
+                    else batch.text_context.to(target)
+                )
+            ),
+            pixel_values=(
+                None
+                if batch.pixel_values is None
+                else (
+                    batch.pixel_values
+                    if batch.pixel_values.device == target
+                    else batch.pixel_values.to(target)
+                )
+            ),
+            weights=(
+                None
+                if batch.weights is None
+                else (batch.weights if batch.weights.device == target else batch.weights.to(target))
+            ),
             embodiment_ids=batch.embodiment_ids,
             sources=batch.sources,
         )

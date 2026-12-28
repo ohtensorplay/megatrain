@@ -35,9 +35,67 @@ MANIFEST = "manifest.json"
 
 def _as_float(value: Any) -> float:
     """Normalize a diagnostic scalar (tensor or Python number)."""
-    if hasattr(value, "detach"):
-        return float(value.detach().flatten()[0])
+    if hasattr(value, "item"):
+        if value.numel() == 1:
+            return float(value.item())
+        return float(value.detach().flatten()[0].item())
     return float(value)
+
+
+def _materialize_scalars(pending: list[tuple[str, Any]]) -> dict[str, float]:
+    """Convert deferred scalar diagnostics to Python floats with minimal D2H syncs.
+
+    Deduplicates tensors that alias the same scalar storage (e.g. when a loss
+    function echoes ``loss.detach()`` inside its diagnostic dict) and batches
+    same-device, same-dtype CUDA scalars into a single ``tp.stack().tolist()``
+    transfer.
+    """
+    out: dict[str, float] = {}
+    if not pending:
+        return out
+
+    # Deduplicate single-element tensors by storage identity so shared scalars
+    # (such as train/loss and a matching diagnostic entry) are transferred once.
+    tensor_keys: list[tuple[str, Any, tuple[Any, ...]]] = []
+    unique_by_id: dict[tuple[Any, ...], Any] = {}
+    cuda_groups: dict[tuple[Any, Any], list[tuple[tuple[Any, ...], Any]]] = {}
+
+    for key, val in pending:
+        if not hasattr(val, "item"):
+            out[key] = float(val)
+            continue
+        if val.numel() != 1:
+            out[key] = float(val.detach().flatten()[0].item())
+            continue
+        ident = (
+            val.device,
+            val.dtype,
+            val.data_ptr(),
+            val.storage_offset() if hasattr(val, "storage_offset") else 0,
+        )
+        tensor_keys.append((key, val, ident))
+        if ident not in unique_by_id:
+            unique_by_id[ident] = val
+            if getattr(val.device, "type", "") == "cuda":
+                cuda_groups.setdefault((val.device, val.dtype), []).append((ident, val))
+
+    resolved: dict[tuple[Any, ...], float] = {}
+    for (_dev, _dt), group in cuda_groups.items():
+        if len(group) >= 2:
+            vals = tp.stack([t.detach().reshape(()) for _, t in group]).tolist()
+            for (ident, _), fval in zip(group, vals, strict=True):
+                resolved[ident] = float(fval)
+        else:
+            ident, t = group[0]
+            resolved[ident] = float(t.item())
+
+    for key, val, ident in tensor_keys:
+        fval = resolved.get(ident)
+        if fval is None:
+            fval = float(val.item())
+            resolved[ident] = fval
+        out[key] = fval
+    return out
 
 
 def _digest(path: Path) -> str:
@@ -198,13 +256,13 @@ class BaseTrainer:
                 self._compiled_policy = tp.compile(
                     self.policy,
                     dynamic=self.config.compile_dynamic,
-                    mode="reduce-overhead",
+                    mode=self.config.compile_mode,
                 )
             else:
                 self._compiled = tp.compile(
                     self._policy_logits,
                     dynamic=self.config.compile_dynamic,
-                    mode="reduce-overhead",
+                    mode=self.config.compile_mode,
                 )
         self.ema: EMAHelper | None = (
             EMAHelper(
@@ -842,38 +900,51 @@ class BaseTrainer:
                 extra["teacher_logprobs"] = self._teacher_logprobs(teacher_input)
 
         self.optimizer.zero_grad(set_to_none=True)
-        loss_sum = 0.0
-        diag_accum: dict[str, float] = {}
+        single_micro = len(spans) == 1
+        loss_terms: list[tuple[Any, float]] = []
+        diag_terms: dict[str, list[tuple[Any, float]]] = {}
+        dev_cm = tp.cuda.device(device) if self._device_type == "cuda" else nullcontext()
         for index, ((start, stop), keep) in enumerate(zip(spans, micro_keeps, strict=True)):
             tensors = (
-                micro_tensors[index]
+                (batch if single_micro else micro_tensors[index])
                 if tensor_input
-                else self.tensor_batch_cls(micros[index], device=device)
+                else self.tensor_batch_cls(batch if single_micro else micros[index], device=device)
             )
-            with tp.amp.autocast(
-                self._device_type, dtype=self._amp_dtype, enabled=self._amp_enabled
-            ):
+            if self._amp_enabled:
+                with tp.amp.autocast(self._device_type, dtype=self._amp_dtype, enabled=True):
+                    logits = (
+                        self._compiled(tensors.input_ids)
+                        if self._compiled
+                        else self._forward(tensors)
+                    )
+            else:
                 logits = (
                     self._compiled(tensors.input_ids) if self._compiled else self._forward(tensors)
                 )
-            fn_kwargs = dict(kwargs)
-            for key, value in extra.items():
-                shape = getattr(value, "shape", None)
-                fn_kwargs[key] = (
-                    value[start:stop]
-                    if shape is not None and len(shape) > 0 and shape[0] == batch_size
-                    else value
-                )
+            if extra:
+                fn_kwargs = dict(kwargs)
+                for key, value in extra.items():
+                    shape = getattr(value, "shape", None)
+                    fn_kwargs[key] = (
+                        value[start:stop]
+                        if (not single_micro)
+                        and shape is not None
+                        and len(shape) > 0
+                        and shape[0] == batch_size
+                        else value
+                    )
+            else:
+                fn_kwargs = kwargs
             accumulation_cm = self._no_sync() if index < len(spans) - 1 else nullcontext()
             weight = keep / max(total_keep, 1)
-            dev_cm = tp.cuda.device(device) if self._device_type == "cuda" else nullcontext()
             with dev_cm, accumulation_cm:
                 loss, diag = loss_fn(logits, tensors, **fn_kwargs)
-                weighted = loss * weight
+                weighted = loss if weight == 1.0 else loss * weight
                 (self.scaler.scale(weighted) if self._scaler_enabled else weighted).backward()
-            loss_sum += _as_float(loss) * weight
+            loss_terms.append((loss.detach() if hasattr(loss, "detach") else loss, weight))
             for key, value in diag.items():
-                diag_accum[key] = diag_accum.get(key, 0.0) + _as_float(value) * weight
+                v_det = value.detach() if hasattr(value, "detach") else value
+                diag_terms.setdefault(key, []).append((v_det, weight))
         if self._scaler_enabled:
             self.scaler.unscale_(self.optimizer)
         grad_norm = None
@@ -894,11 +965,22 @@ class BaseTrainer:
                 self.ema.update(self.policy)
             self.optimizer.zero_grad(set_to_none=True)
             self.step_count += 1
-        metrics = {f"train/{key}": value for key, value in diag_accum.items()}
-        metrics["train/loss"] = loss_sum
+        pending: list[tuple[str, Any]] = []
+        if single_micro and loss_terms[0][1] == 1.0:
+            pending.append(("train/loss", loss_terms[0][0]))
+            for key, items in diag_terms.items():
+                pending.append((f"train/{key}", items[0][0]))
+            if grad_norm is not None:
+                pending.append(("train/grad_norm", grad_norm))
+            metrics = _materialize_scalars(pending)
+        else:
+            metrics = {}
+            for key, items in diag_terms.items():
+                metrics[f"train/{key}"] = sum(_as_float(v) * w for v, w in items)
+            metrics["train/loss"] = sum(_as_float(v) * w for v, w in loss_terms)
+            if grad_norm is not None:
+                metrics["train/grad_norm"] = _as_float(grad_norm)
         metrics["train/step"] = float(self.step_count)
-        if grad_norm is not None:
-            metrics["train/grad_norm"] = float(grad_norm.flatten()[0])
         if self._scaler_enabled:
             metrics["train/scale"] = float(self.scaler.get_scale())
         return metrics
@@ -917,11 +999,68 @@ class BaseTrainer:
 
         cfg = self.config
         device = cfg.device
+        self.optimizer.zero_grad(set_to_none=True)
+
+        if cfg.gradient_accumulation_steps == 1:
+            # Fast-path single-microbatch step: skip batch_size/slice/loss_weight,
+            # avoid loss * 1.0 autograd node, skip autocast(enabled=False), and
+            # defer all scalar metric reads until after optimizer.step().
+            micro = adapter.to_device(batch, device)
+            if self.prepare_batch is not None:
+                micro = self.prepare_batch(micro, self.aux_models)
+            if self._amp_enabled:
+                with tp.amp.autocast(self._device_type, dtype=self._amp_dtype, enabled=True):
+                    output = self._forward(micro)
+            else:
+                output = self._forward(micro)
+            if loss_kwargs or aux:
+                fn_kwargs = dict(loss_kwargs) if loss_kwargs else {}
+                if aux:
+                    fn_kwargs.update(aux)
+                loss, diag = loss_fn(output, micro, **fn_kwargs)
+            else:
+                loss, diag = loss_fn(output, micro)
+            (self.scaler.scale(loss) if self._scaler_enabled else loss).backward()
+
+            if self._scaler_enabled:
+                self.scaler.unscale_(self.optimizer)
+            grad_norm = None
+            if cfg.max_grad_norm is not None:
+                grad_norm = tp.nn.utils.clip_grad_norm_(
+                    [param for group in self.optimizer.param_groups for param in group["params"]],
+                    cfg.max_grad_norm,
+                )
+            if not dry_run:
+                if self._scaler_enabled:
+                    self.scaler.step(self.optimizer)
+                    self.scaler.update()
+                else:
+                    self.optimizer.step()
+                if self.scheduler is not None:
+                    self.scheduler.step()
+                if self.ema is not None:
+                    self.ema.update(self.policy)
+                self.optimizer.zero_grad(set_to_none=True)
+                self.step_count += 1
+
+            pending: list[tuple[str, Any]] = [
+                ("train/loss", loss.detach() if hasattr(loss, "detach") else loss)
+            ]
+            for key, value in diag.items():
+                pending.append((f"train/{key}", value))
+            if grad_norm is not None:
+                pending.append(("train/grad_norm", grad_norm))
+            metrics = _materialize_scalars(pending)
+            metrics["train/step"] = float(self.step_count)
+            if self._scaler_enabled:
+                metrics["train/scale"] = float(self.scaler.get_scale())
+            return metrics
+
         batch_size = adapter.batch_size(batch)
         n = min(cfg.gradient_accumulation_steps, max(batch_size, 1))
         size = (batch_size + n - 1) // n
         spans = [(start, min(start + size, batch_size)) for start in range(0, batch_size, size)]
-        raw_micros = [adapter.slice(batch, s, e) for s, e in spans]
+        raw_micros = [batch] if len(spans) == 1 else [adapter.slice(batch, s, e) for s, e in spans]
         prepared_micros: list[Any] = []
         micro_weights: list[float] = []
         for micro in raw_micros:
@@ -929,38 +1068,50 @@ class BaseTrainer:
             if self.prepare_batch is not None:
                 dev_micro = self.prepare_batch(dev_micro, self.aux_models)
             prepared_micros.append(dev_micro)
-            micro_weights.append(adapter.loss_weight(dev_micro))
-        total_weight = max(sum(micro_weights), 1e-12)
+            if len(spans) > 1:
+                micro_weights.append(adapter.loss_weight(dev_micro))
+        if len(spans) == 1:
+            micro_weights = [1.0]
+            total_weight = 1.0
+        else:
+            total_weight = max(sum(micro_weights), 1e-12)
 
         kwargs = dict(loss_kwargs or {})
         extra = dict(aux or {})
-        self.optimizer.zero_grad(set_to_none=True)
-        loss_sum = 0.0
-        diag_accum: dict[str, float] = {}
+        loss_terms: list[tuple[Any, float]] = []
+        diag_terms: dict[str, list[tuple[Any, float]]] = {}
         for index, ((start, stop), micro, mw) in enumerate(
             zip(spans, prepared_micros, micro_weights, strict=True)
         ):
-            with tp.amp.autocast(
-                self._device_type, dtype=self._amp_dtype, enabled=self._amp_enabled
-            ):
+            if self._amp_enabled:
+                with tp.amp.autocast(self._device_type, dtype=self._amp_dtype, enabled=True):
+                    output = self._forward(micro)
+            else:
                 output = self._forward(micro)
-            fn_kwargs = dict(kwargs)
-            for key, value in extra.items():
-                shape = getattr(value, "shape", None)
-                fn_kwargs[key] = (
-                    value[start:stop]
-                    if shape is not None and len(shape) > 0 and int(shape[0]) == batch_size
-                    else value
-                )
+            if extra:
+                fn_kwargs = dict(kwargs)
+                for key, value in extra.items():
+                    shape = getattr(value, "shape", None)
+                    fn_kwargs[key] = (
+                        value[start:stop]
+                        if len(spans) > 1
+                        and shape is not None
+                        and len(shape) > 0
+                        and int(shape[0]) == batch_size
+                        else value
+                    )
+            else:
+                fn_kwargs = kwargs
             accumulation_cm = self._no_sync() if index < len(spans) - 1 else nullcontext()
             weight = mw / total_weight
             with accumulation_cm:
                 loss, diag = loss_fn(output, micro, **fn_kwargs)
-                weighted = loss * weight
+                weighted = loss if weight == 1.0 else loss * weight
                 (self.scaler.scale(weighted) if self._scaler_enabled else weighted).backward()
-            loss_sum += _as_float(loss) * weight
+            loss_terms.append((loss.detach() if hasattr(loss, "detach") else loss, weight))
             for key, value in diag.items():
-                diag_accum[key] = diag_accum.get(key, 0.0) + _as_float(value) * weight
+                v_det = value.detach() if hasattr(value, "detach") else value
+                diag_terms.setdefault(key, []).append((v_det, weight))
 
         if self._scaler_enabled:
             self.scaler.unscale_(self.optimizer)
@@ -982,11 +1133,22 @@ class BaseTrainer:
                 self.ema.update(self.policy)
             self.optimizer.zero_grad(set_to_none=True)
             self.step_count += 1
-        metrics = {f"train/{key}": value for key, value in diag_accum.items()}
-        metrics["train/loss"] = loss_sum
+
+        if len(spans) == 1:
+            pending_single: list[tuple[str, Any]] = [("train/loss", loss_terms[0][0])]
+            for key, items in diag_terms.items():
+                pending_single.append((f"train/{key}", items[0][0]))
+            if grad_norm is not None:
+                pending_single.append(("train/grad_norm", grad_norm))
+            metrics = _materialize_scalars(pending_single)
+        else:
+            metrics = {}
+            for key, items in diag_terms.items():
+                metrics[f"train/{key}"] = sum(_as_float(v) * w for v, w in items)
+            metrics["train/loss"] = sum(_as_float(v) * w for v, w in loss_terms)
+            if grad_norm is not None:
+                metrics["train/grad_norm"] = _as_float(grad_norm)
         metrics["train/step"] = float(self.step_count)
-        if grad_norm is not None:
-            metrics["train/grad_norm"] = float(grad_norm.flatten()[0])
         if self._scaler_enabled:
             metrics["train/scale"] = float(self.scaler.get_scale())
         return metrics

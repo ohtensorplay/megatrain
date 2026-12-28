@@ -50,6 +50,8 @@ class TrainerConfig:
     # measured slower + 3.7 GiB heavier than dynamic=False on fixed-shape GPT
     # (84.5k vs 74.9k tok/s). Turn it on only for 真正的 varlen/packed batches.
     compile_dynamic: bool = False
+    compile_mode: str = "reduce-overhead"
+    """Compilation mode forwarded to ``tp.compile(..., mode=compile_mode)``."""
 
     parallel: str = "none"
     """Multi-GPU strategy owned by the trainer.

@@ -157,3 +157,41 @@ def test_dict_batch_auto_adapter_without_explicit_arg() -> None:
     )
     assert m["train/step"] == 1.0
     assert "train/mse" in m
+
+
+def test_trainer_config_compile_mode_and_adapter_fast_paths() -> None:
+    """compile_mode defaults to reduce-overhead and single-step fast paths stay exact."""
+    assert TrainerConfig().compile_mode == "reduce-overhead"
+    assert TrainerConfig(compile_mode="default").compile_mode == "default"
+
+    adapter = DictBatchAdapter(batch_size_key="x")
+    batch = {"x": tp.randn(4, 4), "y": tp.randn(4, 2), "tag": "same"}
+    placed = adapter.to_device(batch, "cpu")
+    assert placed is batch
+
+    tp.manual_seed(0)
+    m1 = tp.nn.Linear(4, 2)
+    m2 = tp.nn.Linear(4, 2)
+    m2.load_state_dict(m1.state_dict())
+    t1 = BaseTrainer(
+        m1,
+        TrainerConfig(device="cpu", learning_rate=1e-2, gradient_accumulation_steps=1),
+        forward_fn=lambda m, b: m(b["x"]),
+        batch_adapter=adapter,
+    )
+    t2 = BaseTrainer(
+        m2,
+        TrainerConfig(device="cpu", learning_rate=1e-2, gradient_accumulation_steps=2),
+        forward_fn=lambda m, b: m(b["x"]),
+        batch_adapter=adapter,
+    )
+
+    def loss_fn(out, b):
+        loss = F.mse_loss(out, b["y"])
+        return loss, {"mse": loss.detach()}
+
+    r1 = t1.train_step(batch, loss_fn=loss_fn)
+    r2 = t2.train_step(batch, loss_fn=loss_fn)
+    assert abs(r1["train/loss"] - r2["train/loss"]) < 1e-6
+    assert abs(r1["train/mse"] - r1["train/loss"]) < 1e-6
+    assert float((m1.weight - m2.weight).abs().max().item()) < 1e-6
