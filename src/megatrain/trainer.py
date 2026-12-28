@@ -1043,15 +1043,21 @@ class BaseTrainer:
                 self.optimizer.zero_grad(set_to_none=True)
                 self.step_count += 1
 
-            pending: list[tuple[str, Any]] = [
-                ("train/loss", loss.detach() if hasattr(loss, "detach") else loss)
-            ]
-            for key, value in diag.items():
-                pending.append((f"train/{key}", value))
-            if grad_norm is not None:
-                pending.append(("train/grad_norm", grad_norm))
-            metrics = _materialize_scalars(pending)
-            metrics["train/step"] = float(self.step_count)
+            if not diag and grad_norm is None:
+                metrics = {
+                    "train/loss": _as_float(loss),
+                    "train/step": float(self.step_count),
+                }
+            else:
+                pending: list[tuple[str, Any]] = [
+                    ("train/loss", loss.detach() if hasattr(loss, "detach") else loss)
+                ]
+                for key, value in diag.items():
+                    pending.append((f"train/{key}", value))
+                if grad_norm is not None:
+                    pending.append(("train/grad_norm", grad_norm))
+                metrics = _materialize_scalars(pending)
+                metrics["train/step"] = float(self.step_count)
             if self._scaler_enabled:
                 metrics["train/scale"] = float(self.scaler.get_scale())
             return metrics

@@ -99,12 +99,18 @@ def physics_field_loss(
     )
     pm = p_valid.unsqueeze(-1)
     diff = (p - tgt) * pm
-    diff_sq = diff.square()
-    diff_sq_per_sample = diff_sq.sum(dim=(1, 2))
+    diff_sq_pt = diff.square().sum(dim=-1)  # [B, N]
+    diff_sq_per_sample = diff_sq_pt.sum(dim=-1)  # [B]
     err_norm = diff_sq_per_sample.sqrt()
 
-    tgt_masked = tgt * pm
-    ref_norm = tgt_masked.square().sum(dim=(1, 2)).sqrt().clamp(min=eps)
+    with tp.no_grad():
+        tgt_masked = tgt * pm
+        ref_norm = tgt_masked.square().sum(dim=(1, 2)).sqrt().clamp(min=eps)
+        pm_sum = p_valid.sum()
+        n_channels = max(1, int(pred.shape[-1]))
+        denom_pts = (pm_sum * n_channels).clamp(min=1.0)
+        active_ratio = pm_sum / max(1, p_valid.numel())
+
     rel_l2_per_sample = err_norm / ref_norm
 
     if batch.weights is not None:
@@ -117,15 +123,8 @@ def physics_field_loss(
     else:
         rel_l2 = rel_l2_per_sample.mean()
 
-    pm_sum = p_valid.sum()
-    n_channels = max(1, int(pred.shape[-1]))
-    denom_pts = (pm_sum * n_channels).clamp(min=1.0)
-    mse = diff_sq_per_sample.sum() / denom_pts
-
     rel_w = float(rel_l2_weight)
     total = rel_l2 if rel_w == 1.0 else rel_w * rel_l2
-    if mse_weight > 0.0:
-        total = total + float(mse_weight) * mse
 
     if boundary_weight > 0.0 and batch.boundary_mask is not None:
         b_valid = (
@@ -133,14 +132,21 @@ def physics_field_loss(
             if batch.boundary_mask.device == dev and batch.boundary_mask.dtype == work_dtype
             else batch.boundary_mask.to(device=dev, dtype=work_dtype)
         )
-        bm = b_valid * p_valid
-        b_denom = (bm.sum() * n_channels).clamp(min=1.0)
-        boundary_mse = (diff_sq * b_valid.square().unsqueeze(-1)).sum() / b_denom
-        total = total + float(boundary_weight) * boundary_mse
+        with tp.no_grad():
+            bm = b_valid * p_valid
+            b_denom = (bm.sum() * n_channels).clamp(min=1.0)
+            b_sq = b_valid.square()
+            bw = float(boundary_weight) / b_denom
+            w_pt = (float(mse_weight) / denom_pts) + bw * b_sq if mse_weight > 0.0 else bw * b_sq
+            mse = diff_sq_per_sample.detach().sum() / denom_pts
+            boundary_mse = (diff_sq_pt.detach() * b_sq).sum() / b_denom
+        total = total + (diff_sq_pt * w_pt).sum()
     else:
+        mse = diff_sq_per_sample.sum() / denom_pts
+        if mse_weight > 0.0:
+            total = total + float(mse_weight) * mse
         boundary_mse = tp.zeros((), device=dev, dtype=work_dtype)
 
-    active_ratio = pm_sum / max(1, p_valid.numel())
     return total, {
         "physics/rel_l2": rel_l2.detach(),
         "physics/mse": mse.detach(),
