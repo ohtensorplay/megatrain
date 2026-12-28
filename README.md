@@ -328,7 +328,7 @@ python bench/scaling_suite.py --gpus 2 --modes none ddp zero tp tp-sp cp vocab
 
 `bench/qwen4_train.py` 用发布版 Qwen4 的 block 结构跑真实训练步：单机把 40 层缩到 4 层（仍保持 3 层 gated delta net : 1 层稀疏注意力的分组）、hidden 512、8 查询头 / 2 KV 头、head_dim 128、256 个路由专家（top-8）+ 1 个共享专家、专家宽度 128（gated SwiGLU）、4 条 hyper-connection 残差流、partial rotary 0.25。线性注意力用 chunked gated delta rule（块内三角逆用重复平方，log₂(chunk) 次矩阵乘）；Qwen4 的稀疏注意力把 indexer 冻结，硬 top-k 选块不带梯度，序列长度不超过 `budget + ratio - 1` 时退化为精确因果注意力。
 
-**未对齐项**：PLE（逐层 n-gram 词法嵌入）与 MTP 头。PLE 表是 `10M × 2048`，单机放不下，而且它是冻结/辅助参数，不进入语言模型梯度；MTP 头是额外的训练目标。两者都在 `models/qwen4.py` 的 docstring 里写明。
+**PLE 与 MTP 对齐**：`megatrain/models/qwen4.py` 与 `megatrain/models/mtp.py` 已实现与 `MegaInfer` 推理逐位对齐的逐层 n-gram 词法嵌入（`Qwen4PerLayerLexicalEmbedding`）与多 Token 预测头（`MultiTokenPredictionHead` + `mtp_sft_loss`）。针对单卡训练（如 `Qwen4-35B-A3B` 约 40 GB BF16 / 20 GB FP8 的冻结 n-gram 大表），默认支持 `ple_cpu_offload=True` 将分片大表常驻 CPU（0 字节 GPU 显存占用）并仅将当前批次聚拢出的 `[batch, seq, ple_embed_dim]` 切片按需转换到设备参与可微分的投影/门控/膨胀因果卷积；小表亦支持 `trainable_ple=True`。MTP 支持共享 `head.weight` 的融合交叉熵（零词表参数复制）及独立 `draft_lm_head` / `mtp.safetensors` 加载，并严格按 `1 + k` 位移同步隔离 prompt（`loss_mask == 0`）与 padding。下方 2× RTX 5090 吞吐基准测自核心 4 层 MoE 主干（`ple_layer_ids=()`、无 MTP 头）。
 
 ```bash
 # 语料是本地 Python 标准库源码首尾拼接（约 8 MB，目标 0–255 字节直出）；
@@ -437,4 +437,4 @@ RTX 5090 单卡，同机交错重复 3 轮、取 step 中位数（共享主机�
 
 ## 验证状态
 
-CPU 单元测试覆盖数值正确性、累积一致性、裁剪、scheduler、打包、checksum、恢复与 checkpoint artifacts（111 个，GPU 项在无卡时自动跳过）；新增的单秩 TP 测试要求分片模型与稠密参考的前向、loss 和全部梯度一致。GPU 侧做了 **RTX 3090 单卡、同模型/同 dtype/同 token 预算** 的 head-to-head（含已安装的 Megatron-Core + Transformer Engine），以及 RTX 5090 ×2 的 1→2 扩展测量；TP 的数学正确性另有 2 Rank 分片对拍（`bench/tp_numerics.py`），CP 的数学正确性有 2 Rank 全参数对拍（`bench/cp_numerics.py`），专家并行的数学正确性有 2 Rank 全参数对拍（`bench/qwen4_numerics.py`）与双卡训练步基准。多卡长时间收敛、设备插件与端到端 RL 吞吐尚未验证；上下文并行已有 2 Rank 前向/梯度对拍（`bench/cp_numerics.py`）与双卡基准；Qwen4 形态的 MoE 训练栈已能跑通前向/反向与 EP=2 训练步，但 PLE/MTP 未实现、长训练收敛未验证；CIFAR-10 ResNet-18 训练步有 RTX 5090 同机对拍（`bench/cifar_resnet.py`），compute 步比 InfiniTrain 快 3.3%、比 torch 快 5.8%，但长训练收敛精度尚未验证，不应据此宣称整体性能。融合 CE 的数值与显存结论有独立测试（`tests/test_fused_ce.py`）和 TP 侧 CUDA 测试（`test/nn/test_nn_functional.py`）。
+CPU 单元测试覆盖数值正确性、累积一致性、裁剪、scheduler、打包、checksum、恢复与 checkpoint artifacts（111 个，GPU 项在无卡时自动跳过）；新增的单秩 TP 测试要求分片模型与稠密参考的前向、loss 和全部梯度一致。GPU 侧做了 **RTX 3090 单卡、同模型/同 dtype/同 token 预算** 的 head-to-head（含已安装的 Megatron-Core + Transformer Engine），以及 RTX 5090 ×2 的 1→2 扩展测量；TP 的数学正确性另有 2 Rank 分片对拍（`bench/tp_numerics.py`），CP 的数学正确性有 2 Rank 全参数对拍（`bench/cp_numerics.py`），专家并行的数学正确性有 2 Rank 全参数对拍（`bench/qwen4_numerics.py`）与双卡训练步基准。多卡长时间收敛、设备插件与端到端 RL 吞吐尚未验证；上下文并行已有 2 Rank 前向/梯度对拍（`bench/cp_numerics.py`）与双卡基准；Qwen4 形态的 MoE 训练栈已能跑通前向/反向、EP=2 训练步以及与推理逐位对齐的 PLE（含 CPU 卸载分片表）和 MTP 多步预测损失（CPU 单测覆盖），但大规模长训练收敛仍未验证；CIFAR-10 ResNet-18 训练步有 RTX 5090 同机对拍（`bench/cifar_resnet.py`），compute 步比 InfiniTrain 快 3.3%、比 torch 快 5.8%，但长训练收敛精度尚未验证，不应据此宣称整体性能。融合 CE 的数值与显存结论有独立测试（`tests/test_fused_ce.py`）和 TP 侧 CUDA 测试（`test/nn/test_nn_functional.py`）。

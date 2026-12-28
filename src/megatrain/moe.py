@@ -40,8 +40,38 @@ from tensorplay.nn.modules.linear import Linear
 from tensorplay.nn.modules.module import Module
 
 _TRITON_GROUPED_MM_GRAD_W = None
+_TRITON_GROUPED_SCALE = None
+_TRITON_DEQUANT_W4A16_3D = None
 _TRITON_IMPORT_FAILED = False
 _TRITON_DRIVER_BOUND = False
+
+
+def _bind_triton_cuda_driver() -> None:
+    """Bind Triton driver to TensorPlay's CUDA stream (avoids AMD/torch probe on NVIDIA)."""
+    global _TRITON_DRIVER_BOUND
+    if _TRITON_DRIVER_BOUND:
+        return
+    import contextlib
+
+    import triton
+
+    dev_name = ""
+    with contextlib.suppress(Exception):
+        dev_name = str(tp.cuda.get_device_name(tp.cuda.current_device())).lower()
+    is_metax = any(k in dev_name for k in ("mars", "metax", "mx", "c500", "c550"))
+    if not is_metax:
+        try:
+            from triton.backends.nvidia.driver import CudaDriver
+
+            drv = CudaDriver()
+            triton.runtime.driver.set_active(drv)
+        except Exception:
+            drv = triton.runtime.driver.active
+    else:
+        drv = triton.runtime.driver.active
+    drv.get_current_device = lambda: tp.cuda.current_device()
+    drv.get_current_stream = lambda dev: tp.cuda.current_stream(dev).cuda_stream
+    _TRITON_DRIVER_BOUND = True
 
 
 def _get_triton_grouped_grad_w():
@@ -110,13 +140,7 @@ def _get_triton_grouped_grad_w():
         c_ptrs = C_ptr + e * stride_ce + offs_k[:, None] * stride_ck + offs_n[None, :] * stride_cn
         tl.store(c_ptrs, acc.to(C_ptr.dtype.element_ty), mask=mask_k[:, None] & mask_n[None, :])
 
-    if not _TRITON_DRIVER_BOUND:
-        # Bind Triton's active CUDA driver to TensorPlay so launches from
-        # TensorPlay's C++ autograd worker threads never call into libtorch.
-        drv = triton.runtime.driver.active
-        drv.get_current_device = lambda: tp.cuda.current_device()
-        drv.get_current_stream = lambda dev: tp.cuda.current_stream(dev).cuda_stream
-        _TRITON_DRIVER_BOUND = True
+    _bind_triton_cuda_driver()
 
     def _run(a, b, offs, num_experts: int):
         a_c = a.contiguous()
@@ -155,6 +179,213 @@ def _get_triton_grouped_grad_w():
     return _TRITON_GROUPED_MM_GRAD_W
 
 
+def _get_triton_grouped_scale():
+    """Return ``(fwd_fn, bwd_fn)`` Triton kernels for segmented per-expert row scaling (DoRA)."""
+    global _TRITON_GROUPED_SCALE, _TRITON_IMPORT_FAILED, _TRITON_DRIVER_BOUND
+    if _TRITON_GROUPED_SCALE is not None:
+        return _TRITON_GROUPED_SCALE
+    if _TRITON_IMPORT_FAILED:
+        return None
+    try:
+        import triton
+        import triton.language as tl
+    except Exception:  # pragma: no cover - optional GPU acceleration
+        _TRITON_IMPORT_FAILED = True
+        return None
+
+    @triton.jit
+    def _grouped_scale_fwd_kernel(
+        X_ptr,
+        S_ptr,
+        Y_ptr,
+        offs_ptr,
+        stride_xm,
+        stride_xn,
+        stride_se,
+        stride_sn,
+        stride_ym,
+        stride_yn,
+        N: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+    ):
+        e = tl.program_id(0)
+        pid_n = tl.program_id(1)
+        start = tl.load(offs_ptr + e - 1) if e > 0 else 0
+        end = tl.load(offs_ptr + e)
+        if start >= end:
+            return
+        offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        mask_n = offs_n < N
+        s = tl.load(S_ptr + e * stride_se + offs_n * stride_sn, mask=mask_n, other=1.0).to(
+            tl.float32
+        )
+        m = start
+        while m < end:
+            offs_m = m + tl.arange(0, BLOCK_M)
+            mask_m = offs_m < end
+            mask = mask_m[:, None] & mask_n[None, :]
+            x = tl.load(
+                X_ptr + offs_m[:, None] * stride_xm + offs_n[None, :] * stride_xn,
+                mask=mask,
+                other=0.0,
+            ).to(tl.float32)
+            tl.store(
+                Y_ptr + offs_m[:, None] * stride_ym + offs_n[None, :] * stride_yn,
+                (x * s[None, :]).to(Y_ptr.dtype.element_ty),
+                mask=mask,
+            )
+            m += BLOCK_M
+
+    @triton.jit
+    def _grouped_scale_bwd_kernel(
+        G_ptr,
+        X_ptr,
+        S_ptr,
+        GX_ptr,
+        GS_ptr,
+        offs_ptr,
+        stride_gm,
+        stride_gn,
+        stride_xm,
+        stride_xn,
+        stride_se,
+        stride_sn,
+        stride_gxm,
+        stride_gxn,
+        stride_gse,
+        stride_gsn,
+        N: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+    ):
+        e = tl.program_id(0)
+        pid_n = tl.program_id(1)
+        start = tl.load(offs_ptr + e - 1) if e > 0 else 0
+        end = tl.load(offs_ptr + e)
+        offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        mask_n = offs_n < N
+        if start >= end:
+            tl.store(
+                GS_ptr + e * stride_gse + offs_n * stride_gsn,
+                tl.zeros((BLOCK_N,), dtype=GS_ptr.dtype.element_ty),
+                mask=mask_n,
+            )
+            return
+        s = tl.load(S_ptr + e * stride_se + offs_n * stride_sn, mask=mask_n, other=1.0).to(
+            tl.float32
+        )
+        gs_acc = tl.zeros((BLOCK_N,), dtype=tl.float32)
+        m = start
+        while m < end:
+            offs_m = m + tl.arange(0, BLOCK_M)
+            mask_m = offs_m < end
+            mask = mask_m[:, None] & mask_n[None, :]
+            g = tl.load(
+                G_ptr + offs_m[:, None] * stride_gm + offs_n[None, :] * stride_gn,
+                mask=mask,
+                other=0.0,
+            ).to(tl.float32)
+            x = tl.load(
+                X_ptr + offs_m[:, None] * stride_xm + offs_n[None, :] * stride_xn,
+                mask=mask,
+                other=0.0,
+            ).to(tl.float32)
+            tl.store(
+                GX_ptr + offs_m[:, None] * stride_gxm + offs_n[None, :] * stride_gxn,
+                (g * s[None, :]).to(GX_ptr.dtype.element_ty),
+                mask=mask,
+            )
+            gs_acc += tl.sum(g * x, axis=0)
+            m += BLOCK_M
+        tl.store(
+            GS_ptr + e * stride_gse + offs_n * stride_gsn,
+            gs_acc.to(GS_ptr.dtype.element_ty),
+            mask=mask_n,
+        )
+
+    _bind_triton_cuda_driver()
+
+    def _fwd(x, s, offs):
+        x_c = x.contiguous()
+        s_c = s.contiguous()
+        n_dim = int(x_c.shape[1])
+        num_e = int(s_c.shape[0])
+        y = tp.empty_like(x_c)
+        bn = 128 if n_dim >= 128 else 64
+        _grouped_scale_fwd_kernel[(num_e, triton.cdiv(n_dim, bn))](
+            x_c,
+            s_c,
+            y,
+            offs,
+            x_c.stride(0),
+            x_c.stride(1),
+            s_c.stride(0),
+            s_c.stride(1),
+            y.stride(0),
+            y.stride(1),
+            N=n_dim,
+            BLOCK_M=32,
+            BLOCK_N=bn,
+            num_warps=4,
+        )
+        return x_c, s_c, y
+
+    def _bwd(g, x_c, s_c, offs):
+        g_c = g.contiguous()
+        n_dim = int(x_c.shape[1])
+        num_e = int(s_c.shape[0])
+        gx = tp.empty_like(x_c)
+        gs = tp.empty_like(s_c)
+        bn = 128 if n_dim >= 128 else 64
+        _grouped_scale_bwd_kernel[(num_e, triton.cdiv(n_dim, bn))](
+            g_c,
+            x_c,
+            s_c,
+            gx,
+            gs,
+            offs,
+            g_c.stride(0),
+            g_c.stride(1),
+            x_c.stride(0),
+            x_c.stride(1),
+            s_c.stride(0),
+            s_c.stride(1),
+            gx.stride(0),
+            gx.stride(1),
+            gs.stride(0),
+            gs.stride(1),
+            N=n_dim,
+            BLOCK_M=32,
+            BLOCK_N=bn,
+            num_warps=4,
+        )
+        return gx, gs
+
+    _TRITON_GROUPED_SCALE = (_fwd, _bwd)
+    return _TRITON_GROUPED_SCALE
+
+
+class _GroupedRowScale(Function):
+    """Fused segmented ``x[start_e:end_e] * scale[e]`` without atomic scatter-add contention."""
+
+    @staticmethod
+    def forward(ctx, x, scale, offs):
+        kernels = _get_triton_grouped_scale()
+        assert kernels is not None
+        x_c, s_c, y = kernels[0](x, scale, offs)
+        ctx.save_for_backward(x_c, s_c, offs)
+        return y
+
+    @staticmethod
+    def backward(ctx, grad_out):
+        x_c, s_c, offs = ctx.saved_tensors
+        kernels = _get_triton_grouped_scale()
+        assert kernels is not None
+        gx, gs = kernels[1](grad_out, x_c, s_c, offs)
+        return gx, gs, None
+
+
 class _GroupedMM(Function):
     """Differentiable grouped GEMM backed by CUDA ``F.grouped_mm`` + Triton ``grad_w``."""
 
@@ -170,16 +401,237 @@ class _GroupedMM(Function):
         grad_w_fn = _get_triton_grouped_grad_w()
         with tp.no_grad():
             grad_out_c = grad_out.contiguous()
-            grad_x = F.grouped_mm(grad_out_c, weight.transpose(1, 2).contiguous(), offs)
+            # F.grouped_mm consumes transposed strides directly (zero HBM copy, ~2.7x faster)
+            grad_x = F.grouped_mm(grad_out_c, weight.transpose(1, 2), offs)
             grad_w = grad_w_fn(x, grad_out_c, offs, weight.shape[0])
         return grad_x, grad_w, None
+
+
+class _GroupedMMFrozenWeight(Function):
+    """Grouped GEMM for frozen expert bases: omits activation save and Triton ``grad_w``."""
+
+    @staticmethod
+    def forward(ctx, x, weight, offs):
+        ctx.save_for_backward(weight, offs)
+        with tp.no_grad():
+            return F.grouped_mm(x, weight, offs)
+
+    @staticmethod
+    def backward(ctx, grad_out):
+        weight, offs = ctx.saved_tensors
+        with tp.no_grad():
+            grad_x = F.grouped_mm(grad_out.contiguous(), weight.transpose(1, 2), offs)
+        return grad_x, None, None
+
+
+def _get_triton_dequant_w4a16_3d():
+    """Return fused Triton 3D W4A16 -> BF16/FP16/FP32 dequantizer if Triton is available."""
+    global _TRITON_DEQUANT_W4A16_3D, _TRITON_IMPORT_FAILED, _TRITON_DRIVER_BOUND
+    if _TRITON_DEQUANT_W4A16_3D is not None:
+        return _TRITON_DEQUANT_W4A16_3D
+    if _TRITON_IMPORT_FAILED:
+        return None
+    try:
+        import triton
+        import triton.language as tl
+    except Exception:  # pragma: no cover - optional GPU acceleration
+        _TRITON_IMPORT_FAILED = True
+        return None
+
+    @triton.jit
+    def _dequant_w4a16_3d_kernel(
+        Q_ptr,
+        S_ptr,
+        O_ptr,
+        M,
+        N: tl.constexpr,
+        N_PACKED: tl.constexpr,
+        N_GROUPS: tl.constexpr,
+        GROUP_SIZE: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+    ):
+        pid_m = tl.program_id(0)
+        pid_n = tl.program_id(1)
+        offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+        offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        mask_m = offs_m < M
+        mask_n = offs_n < N
+        mask = mask_m[:, None] & mask_n[None, :]
+
+        word_idx = offs_n >> 3
+        bit_shift = (offs_n & 7) << 2
+        grp_idx = offs_n // GROUP_SIZE
+
+        q_word = tl.load(Q_ptr + offs_m[:, None] * N_PACKED + word_idx[None, :], mask=mask, other=0)
+        nibble = ((q_word >> bit_shift[None, :]) & 0xF).to(tl.float32) - 8.0
+        sc = tl.load(
+            S_ptr + offs_m[:, None] * N_GROUPS + grp_idx[None, :], mask=mask, other=0.0
+        ).to(tl.float32)
+        out = (nibble * sc).to(O_ptr.dtype.element_ty)
+        tl.store(O_ptr + offs_m[:, None] * N + offs_n[None, :], out, mask=mask)
+
+    _bind_triton_cuda_driver()
+
+    def _run(qweight: tp.Tensor, scales: tp.Tensor, group_size: int, dtype) -> tp.Tensor:
+        q_c = qweight.contiguous()
+        s_c = scales.contiguous()
+        e_dim, k_dim, n_packed = int(q_c.shape[0]), int(q_c.shape[1]), int(q_c.shape[2])
+        n_dim = n_packed * 8
+        n_groups = int(s_c.shape[2])
+        m_total = e_dim * k_dim
+        out = tp.empty((e_dim, k_dim, n_dim), dtype=dtype, device=q_c.device)
+        block_m = 4
+        block_n = 128 if n_dim >= 128 else 64
+        grid = (triton.cdiv(m_total, block_m), triton.cdiv(n_dim, block_n))
+        _dequant_w4a16_3d_kernel[grid](
+            q_c,
+            s_c,
+            out,
+            m_total,
+            N=n_dim,
+            N_PACKED=n_packed,
+            N_GROUPS=n_groups,
+            GROUP_SIZE=group_size,
+            BLOCK_M=block_m,
+            BLOCK_N=block_n,
+            num_warps=4,
+        )
+        return out
+
+    _TRITON_DEQUANT_W4A16_3D = _run
+    return _TRITON_DEQUANT_W4A16_3D
+
+
+def quantize_3d_w4a16(
+    weight_ekn: tp.Tensor,
+    *,
+    group_size: int = 128,
+) -> tuple[tp.Tensor, tp.Tensor]:
+    """Symmetric per-group W4A16 packing of a 3D MoE tensor ``[E, K, N]`` along ``N``."""
+    e_dim, k_dim, n_dim = (
+        int(weight_ekn.shape[0]),
+        int(weight_ekn.shape[1]),
+        int(weight_ekn.shape[2]),
+    )
+    if n_dim % group_size != 0 or group_size % 8 != 0:
+        raise ValueError(
+            f"quantize_3d_w4a16 requires N ({n_dim}) % group_size ({group_size}) == 0 "
+            "and group_size % 8 == 0"
+        )
+    with tp.no_grad():
+        wf = weight_ekn.detach().to(tp.float32)
+        grouped = wf.reshape(e_dim, k_dim, n_dim // group_size, group_size)
+        absmax = grouped.abs().amax(dim=-1).clamp(min=1.0e-8)
+        scales_f32 = absmax / 7.0
+        q = (grouped / scales_f32.unsqueeze(-1)).round().clamp(-8, 7).to(tp.int32) + 8
+        q_nib = q.reshape(e_dim, k_dim, n_dim // 8, 8)
+        shifts = tp.arange(0, 32, 4, dtype=tp.int32, device=wf.device).reshape(1, 1, 1, 8)
+        qweight = ((q_nib & 0xF) << shifts).sum(dim=-1).to(tp.int32).contiguous()
+        scales = scales_f32.to(tp.bfloat16).contiguous()
+    return qweight, scales
+
+
+def dequantize_3d_w4a16(
+    qweight: tp.Tensor,
+    scales: tp.Tensor,
+    *,
+    group_size: int = 128,
+    dtype=tp.bfloat16,
+) -> tp.Tensor:
+    """Dequantize 3D packed W4A16 ``[E, K, N // 8]`` into ``[E, K, N]`` (fused Triton on CUDA)."""
+    if qweight.device.type == "cuda":
+        triton_fn = _get_triton_dequant_w4a16_3d()
+        if triton_fn is not None:
+            return triton_fn(qweight, scales, int(group_size), dtype)
+    e_dim, k_dim, n_packed = int(qweight.shape[0]), int(qweight.shape[1]), int(qweight.shape[2])
+    n_dim = n_packed * 8
+    shifts = tp.arange(0, 32, 4, dtype=tp.int32, device=qweight.device).reshape(1, 1, 1, 8)
+    unpacked = ((qweight.unsqueeze(-1) >> shifts) & 0xF).to(tp.float32) - 8.0
+    flat = unpacked.reshape(e_dim, k_dim, n_dim // group_size, group_size)
+    dense = (flat * scales.to(tp.float32).unsqueeze(-1)).reshape(e_dim, k_dim, n_dim)
+    return dense.to(dtype)
+
+
+def quantize_3d_fp8(weight_ekn: tp.Tensor) -> tuple[tp.Tensor, tp.Tensor]:
+    """Per-expert per-channel FP8 (E4M3FN) quantization of a 3D MoE tensor ``[E, K, N]``."""
+    with tp.no_grad():
+        wf = weight_ekn.detach().to(tp.float32)
+        absmax = wf.abs().amax(dim=1, keepdim=True).clamp(min=1.0e-8)  # [E, 1, N]
+        scales_f32 = absmax / 448.0
+        q_fp8 = (wf / scales_f32).clamp(-448.0, 448.0).to(tp.float8_e4m3fn).contiguous()
+        scales = scales_f32.to(tp.bfloat16).contiguous()
+    return q_fp8, scales
+
+
+def dequantize_3d_fp8(
+    fp8_weight: tp.Tensor,
+    scales: tp.Tensor,
+    *,
+    dtype=tp.bfloat16,
+) -> tp.Tensor:
+    """Dequantize 3D packed FP8 ``[E, K, N]`` in-place into ``dtype`` without extra HBM copy."""
+    out = fp8_weight.to(dtype)
+    out.mul_(scales.to(dtype))
+    return out
+
+
+class _GroupedMMFrozenW4A16Weight(Function):
+    """Memory-minimal grouped GEMM over frozen 3D W4A16 expert weights (4x VRAM reduction)."""
+
+    @staticmethod
+    def forward(ctx, x, qweight, scales, offs, group_size):
+        ctx.save_for_backward(qweight, scales, offs)
+        ctx.group_size = int(group_size)
+        with tp.no_grad():
+            w_dense = dequantize_3d_w4a16(qweight, scales, group_size=ctx.group_size, dtype=x.dtype)
+            out = F.grouped_mm(x, w_dense, offs)
+            del w_dense
+            return out
+
+    @staticmethod
+    def backward(ctx, grad_out):
+        qweight, scales, offs = ctx.saved_tensors
+        with tp.no_grad():
+            w_dense = dequantize_3d_w4a16(
+                qweight, scales, group_size=ctx.group_size, dtype=grad_out.dtype
+            )
+            grad_x = F.grouped_mm(grad_out.contiguous(), w_dense.transpose(1, 2), offs)
+            del w_dense
+        return grad_x, None, None, None, None
+
+
+class _GroupedMMFrozenFP8Weight(Function):
+    """Near-lossless grouped GEMM over frozen 3D FP8 expert weights (2x VRAM reduction)."""
+
+    @staticmethod
+    def forward(ctx, x, fp8_weight, scales, offs):
+        ctx.save_for_backward(fp8_weight, scales, offs)
+        with tp.no_grad():
+            w_dense = dequantize_3d_fp8(fp8_weight, scales, dtype=x.dtype)
+            out = F.grouped_mm(x, w_dense, offs)
+            del w_dense
+            return out
+
+    @staticmethod
+    def backward(ctx, grad_out):
+        fp8_weight, scales, offs = ctx.saved_tensors
+        with tp.no_grad():
+            w_dense = dequantize_3d_fp8(fp8_weight, scales, dtype=grad_out.dtype)
+            grad_x = F.grouped_mm(grad_out.contiguous(), w_dense.transpose(1, 2), offs)
+            del w_dense
+        return grad_x, None, None, None
 
 
 __all__ = [
     "ExpertMLP",
     "MoE",
+    "dequantize_3d_fp8",
+    "dequantize_3d_w4a16",
     "expert_sharded_parameter_names",
     "prepare_expert_parallel",
+    "quantize_3d_fp8",
+    "quantize_3d_w4a16",
 ]
 
 

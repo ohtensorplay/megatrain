@@ -27,6 +27,7 @@ __all__ = [
     "LOSS_TYPES",
     "TensorBatch",
     "masked_mean",
+    "mtp_sft_loss",
     "sft_loss",
     "sft_loss_vocab_parallel",
     "sft_loss_with_head",
@@ -43,9 +44,10 @@ class TensorBatch:
         self.loss_mask = tp.tensor(batch.loss_mask, dtype=tp.float32, device=device)
         self.cu_seqlens = tp.tensor(batch.cu_seqlens, dtype=tp.long, device=device)
         self.max_len = batch.max_len
-        # Host-side flag so the loss can pick the ignore_index reduction
-        # without a device sync. The documented mask contract is binary.
+        # Host-side flags so downstream losses and attention can take fast paths
+        # without forcing a device sync.
         self.binary_mask = all(m == 0 or m == 1 for row in batch.loss_mask for m in row)
+        self.all_attended = all(m != 0 for row in batch.attention_mask for m in row)
 
 
 def token_logprobs(logits, input_ids):
@@ -95,6 +97,11 @@ def sft_loss(
     label_smoothing: float = 0.0,
     ce_chunk_tokens: int | None = None,
     ce_impl: str = "native",
+    mtp_hidden=None,
+    mtp_logits=None,
+    mtp_loss_coef: float = 0.0,
+    head_weight=None,
+    head_bias=None,
 ):
     """Next-token CE with optional frozen-teacher KL.
 
@@ -119,6 +126,33 @@ def sft_loss(
         raise ValueError("ce_impl must be 'native', 'native_ignore' or 'logsumexp'")
     if ce_impl == "logsumexp" and label_smoothing:
         raise ValueError("ce_impl='logsumexp' requires label_smoothing == 0")
+
+    if hasattr(logits, "main") and hasattr(logits, "mtp_hidden"):
+        return mtp_sft_loss(
+            logits,
+            batch,
+            head_weight=head_weight,
+            head_bias=head_bias,
+            mtp_loss_coef=mtp_loss_coef,
+            teacher_logprobs=teacher_logprobs,
+            distill_coef=distill_coef,
+            kl_type=kl_type,
+            label_smoothing=label_smoothing,
+        )
+    if (mtp_hidden is not None or mtp_logits is not None) and mtp_loss_coef != 0.0:
+        return mtp_sft_loss(
+            logits,
+            batch,
+            head_weight=head_weight,
+            head_bias=head_bias,
+            mtp_hidden=mtp_hidden,
+            mtp_logits=mtp_logits,
+            mtp_loss_coef=mtp_loss_coef,
+            teacher_logprobs=teacher_logprobs,
+            distill_coef=distill_coef,
+            kl_type=kl_type,
+            label_smoothing=label_smoothing,
+        )
 
     vocab = logits.shape[-1]
 
@@ -238,6 +272,9 @@ def sft_loss_with_head(
     distill_coef: float = 0.0,
     kl_type: str = "k3",
     label_smoothing: float = 0.0,
+    mtp_hidden=None,
+    mtp_logits=None,
+    mtp_loss_coef: float = 0.0,
 ):
     """Next-token CE whose projection never materializes its logits.
 
@@ -263,6 +300,41 @@ def sft_loss_with_head(
         logits themselves; those configurations delegate to :func:`sft_loss`
         and therefore keep the ordinary path.
     """
+    if hasattr(hidden, "main") and hasattr(hidden, "mtp_hidden"):
+        return mtp_sft_loss(
+            hidden,
+            batch,
+            head_weight=head_weight,
+            head_bias=head_bias,
+            mtp_loss_coef=mtp_loss_coef,
+            teacher_logprobs=teacher_logprobs,
+            distill_coef=distill_coef,
+            kl_type=kl_type,
+            label_smoothing=label_smoothing,
+        )
+    if (mtp_hidden is not None or mtp_logits is not None) and mtp_loss_coef != 0.0:
+        main_loss, main_diag = sft_loss_with_head(
+            hidden,
+            batch,
+            head_weight,
+            head_bias=head_bias,
+            teacher_logprobs=teacher_logprobs,
+            distill_coef=distill_coef,
+            kl_type=kl_type,
+            label_smoothing=label_smoothing,
+        )
+        return _add_mtp_loss_terms(
+            main_loss,
+            main_diag,
+            batch,
+            head_weight=head_weight,
+            head_bias=head_bias,
+            mtp_hidden=mtp_hidden,
+            mtp_logits=mtp_logits,
+            mtp_loss_coef=mtp_loss_coef,
+            label_smoothing=label_smoothing,
+        )
+
     if teacher_logprobs is not None and distill_coef:
         logits = F.linear(hidden, head_weight, head_bias)
         return sft_loss(
@@ -283,14 +355,28 @@ def sft_loss_with_head(
     # -100 is outside the vocabulary, so it can only come from this masking.
     targets = ids.masked_fill(mask == 0, -100)
     rows = hidden[:, :-1, :].reshape(-1, hidden.shape[-1])
-    token_ce = F.linear_cross_entropy(
-        rows,
-        head_weight,
-        targets,
-        linear_bias=head_bias,
-        ignore_index=-100,
-        reduction="none",
-    )
+    if getattr(rows.device, "type", None) == "cuda":
+        with tp.cuda.device(rows.device):
+            token_ce = F.linear_cross_entropy(
+                rows,
+                head_weight,
+                targets,
+                linear_bias=head_bias,
+                ignore_index=-100,
+                reduction="none",
+            )
+        if token_ce.requires_grad:
+            dev = rows.device
+            token_ce.register_hook(lambda g, _d=dev: (tp.cuda.set_device(_d), g)[1])
+    else:
+        token_ce = F.linear_cross_entropy(
+            rows,
+            head_weight,
+            targets,
+            linear_bias=head_bias,
+            ignore_index=-100,
+            reduction="none",
+        )
     keep = mask.to(token_ce.dtype)
     denom = keep.sum().clamp(min=1.0)
     ce = token_ce.sum() / denom
@@ -340,3 +426,245 @@ def sft_loss_vocab_parallel(
         "tokens": keep.sum().detach(),
         "local_vocab": head.local_vocab,
     }
+
+
+def _normalize_mtp_sequence(seq) -> tuple[tp.Tensor, ...]:
+    if seq is None:
+        return ()
+    if isinstance(seq, tp.Tensor):
+        return (seq,)
+    return tuple(seq)
+
+
+def _shifted_mtp_target_mask(batch, shift: int) -> tp.Tensor:
+    """Target mask for prediction depth ``k`` (``shift = 1 + k``).
+
+    Strictly shifts ``loss_mask`` by ``1 + k`` so prompt tokens (``loss_mask == 0``)
+    never supervise an MTP head, and additionally requires every token along the
+    causal fusion chain ``[t, t + 1, ..., t + 1 + k]`` to carry a non-zero
+    ``attention_mask`` when present (eliminating left/right padding and padded
+    boundary leakage).
+    """
+    seq_len = int(batch.input_ids.shape[1])
+    target_mask = batch.loss_mask[:, shift:]
+    attn_mask = getattr(batch, "attention_mask", None)
+    if attn_mask is None:
+        return target_mask
+    pred_len = seq_len - shift
+    valid = attn_mask[:, :pred_len].ne(0)
+    for offset in range(1, shift + 1):
+        valid = valid.logical_and(attn_mask[:, offset : offset + pred_len].ne(0))
+    return target_mask * valid.to(target_mask.dtype)
+
+
+def _single_mtp_depth_ce(
+    pred: tp.Tensor,
+    batch,
+    *,
+    shift: int,
+    is_logits: bool,
+    head_weight=None,
+    head_bias=None,
+    binary_mask: bool = True,
+    label_smoothing: float = 0.0,
+) -> tuple[tp.Tensor, tp.Tensor]:
+    """Cross-entropy for one MTP depth ``k`` (``shift = 1 + k``)."""
+    seq_len = int(batch.input_ids.shape[1])
+    pred_len = seq_len - shift
+    if pred_len <= 0 or int(pred.shape[1]) == 0:
+        zero = pred.sum() * 0.0
+        zero_tok = tp.zeros((), dtype=batch.loss_mask.dtype, device=pred.device)
+        return zero, zero_tok
+    if int(pred.shape[1]) < pred_len:
+        raise ValueError(
+            f"MTP depth shift={shift} expected at least {pred_len} time steps, "
+            f"got shape {tuple(pred.shape)}"
+        )
+
+    aligned = pred[:, :pred_len, :]
+    target_ids = batch.input_ids[:, shift:]
+    target_mask = _shifted_mtp_target_mask(batch, shift)
+    flat_ids = target_ids.reshape(-1)
+    flat_mask = target_mask.reshape(-1)
+
+    if not is_logits:
+        if head_weight is None:
+            raise ValueError("mtp_sft_loss with MTP hidden states requires head_weight")
+        flat_rows = aligned.reshape(-1, int(aligned.shape[-1]))
+        if binary_mask and label_smoothing == 0.0:
+            masked_targets = flat_ids.masked_fill(flat_mask == 0, -100)
+            token_ce = F.linear_cross_entropy(
+                flat_rows,
+                head_weight,
+                masked_targets,
+                linear_bias=head_bias,
+                ignore_index=-100,
+                reduction="none",
+            )
+            keep = flat_mask.to(token_ce.dtype)
+            tokens = keep.sum()
+            return token_ce.sum() / tokens.clamp(min=1.0), tokens
+        flat_logits = F.linear(flat_rows, head_weight, head_bias)
+    else:
+        flat_logits = aligned.reshape(-1, int(aligned.shape[-1]))
+
+    if binary_mask and label_smoothing == 0.0:
+        masked_targets = flat_ids.masked_fill(flat_mask == 0, -100)
+        keep = flat_mask.to(flat_logits.dtype)
+        tokens = keep.sum()
+        ce_sum = F.cross_entropy(
+            flat_logits,
+            masked_targets,
+            reduction="sum",
+            ignore_index=-100,
+        )
+        return ce_sum / tokens.to(ce_sum.dtype).clamp(min=1.0), tokens
+
+    token_ce = F.cross_entropy(
+        flat_logits,
+        flat_ids,
+        reduction="none",
+        label_smoothing=label_smoothing,
+    )
+    keep = flat_mask.to(token_ce.dtype)
+    tokens = keep.sum()
+    return (token_ce * keep).sum() / tokens.clamp(min=1.0), tokens
+
+
+def _add_mtp_loss_terms(
+    main_loss: tp.Tensor,
+    main_diag: dict[str, tp.Tensor | int | float],
+    batch,
+    *,
+    head_weight=None,
+    head_bias=None,
+    mtp_hidden=None,
+    mtp_logits=None,
+    mtp_loss_coef: float = 0.1,
+    label_smoothing: float = 0.0,
+) -> tuple[tp.Tensor, dict[str, tp.Tensor | int | float]]:
+    if mtp_loss_coef < 0.0:
+        raise ValueError("mtp_loss_coef must be non-negative")
+    logits_seq = _normalize_mtp_sequence(mtp_logits)
+    hidden_seq = _normalize_mtp_sequence(mtp_hidden)
+    use_logits = len(logits_seq) > 0 and (head_weight is None or len(hidden_seq) == 0)
+    preds = logits_seq if use_logits else hidden_seq
+    num_heads = len(preds)
+    diag = dict(main_diag)
+    if num_heads == 0 or mtp_loss_coef == 0.0:
+        zero_val = main_loss.detach() * 0.0
+        diag["mtp_ce"] = zero_val
+        diag["mtp_tokens"] = tp.zeros((), dtype=batch.loss_mask.dtype, device=main_loss.device)
+        return main_loss, diag
+
+    binary = _binary_mask(batch)
+    depth_losses: list[tp.Tensor] = []
+    total_mtp_tokens: tp.Tensor | None = None
+    for idx, pred in enumerate(preds):
+        shift = 2 + idx  # depth k = idx + 1 predicts t + 1 + k
+        ce_k, tok_k = _single_mtp_depth_ce(
+            pred,
+            batch,
+            shift=shift,
+            is_logits=use_logits,
+            head_weight=head_weight,
+            head_bias=head_bias,
+            binary_mask=binary,
+            label_smoothing=label_smoothing,
+        )
+        depth_losses.append(ce_k)
+        total_mtp_tokens = tok_k if total_mtp_tokens is None else (total_mtp_tokens + tok_k)
+
+    mean_mtp_ce = sum(depth_losses) / float(num_heads)
+    assert total_mtp_tokens is not None
+    diag["mtp_ce"] = mean_mtp_ce.detach()
+    diag["mtp_tokens"] = total_mtp_tokens.detach()
+    return main_loss + mtp_loss_coef * mean_mtp_ce, diag
+
+
+def mtp_sft_loss(
+    model_output,
+    batch: TensorBatch,
+    *,
+    head_weight=None,
+    head_bias=None,
+    mtp_hidden=None,
+    mtp_logits=None,
+    mtp_loss_coef: float = 0.1,
+    teacher_logprobs=None,
+    distill_coef: float = 0.0,
+    kl_type: str = "k3",
+    label_smoothing: float = 0.0,
+):
+    """Joint main-trunk + Multi-Token Prediction (MTP) SFT / pretraining objective.
+
+    Accepts:
+    * An :class:`~megatrain.models.MTPOutput` (either ``is_hidden=True`` for
+      memory-efficient fused ``F.linear_cross_entropy`` sharing ``head_weight``,
+      or ``is_hidden=False`` with pre-projected logits),
+    * A ``(main_tensor, mtp_hidden_or_logits)`` 2-tuple, or
+    * A plain ``main_tensor`` accompanied by ``mtp_hidden=...`` or ``mtp_logits=...``.
+
+    For each prediction depth ``k = 1..K``, both ``input_ids`` and ``loss_mask``
+    are strictly shifted by ``1 + k`` positions (and gated by ``attention_mask``
+    across the full ``[t, ..., t + 1 + k]`` causal window), ensuring prompt
+    tokens (``loss_mask == 0``), padding, and boundary positions never leak
+    into MTP loss or corrupt gradients.
+    """
+    is_hidden = False
+    if hasattr(model_output, "main") and hasattr(model_output, "mtp_hidden"):
+        main_tensor = model_output.main
+        is_hidden = bool(getattr(model_output, "is_hidden", False))
+        if mtp_hidden is None:
+            mtp_hidden = model_output.mtp_hidden
+        if mtp_logits is None:
+            mtp_logits = getattr(model_output, "mtp_logits", None)
+    elif isinstance(model_output, tuple) and len(model_output) == 2:
+        main_tensor, second = model_output
+        seq = _normalize_mtp_sequence(second)
+        if head_weight is not None and seq and seq[0].shape[-1] == head_weight.shape[1]:
+            is_hidden = main_tensor.shape[-1] == head_weight.shape[1]
+            if mtp_hidden is None:
+                mtp_hidden = seq
+        else:
+            if mtp_logits is None:
+                mtp_logits = seq
+    else:
+        main_tensor = model_output
+        if head_weight is not None and int(main_tensor.shape[-1]) == int(head_weight.shape[1]):
+            is_hidden = True
+
+    if is_hidden:
+        if head_weight is None:
+            raise ValueError("mtp_sft_loss with main hidden states requires head_weight")
+        main_loss, main_diag = sft_loss_with_head(
+            main_tensor,
+            batch,
+            head_weight,
+            head_bias=head_bias,
+            teacher_logprobs=teacher_logprobs,
+            distill_coef=distill_coef,
+            kl_type=kl_type,
+            label_smoothing=label_smoothing,
+        )
+    else:
+        main_loss, main_diag = sft_loss(
+            main_tensor,
+            batch,
+            teacher_logprobs=teacher_logprobs,
+            distill_coef=distill_coef,
+            kl_type=kl_type,
+            label_smoothing=label_smoothing,
+        )
+
+    return _add_mtp_loss_terms(
+        main_loss,
+        main_diag,
+        batch,
+        head_weight=head_weight,
+        head_bias=head_bias,
+        mtp_hidden=mtp_hidden,
+        mtp_logits=mtp_logits,
+        mtp_loss_coef=mtp_loss_coef,
+        label_smoothing=label_smoothing,
+    )

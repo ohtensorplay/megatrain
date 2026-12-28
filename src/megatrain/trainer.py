@@ -140,19 +140,28 @@ class BaseTrainer:
             name: prepare_aux_module(spec, self.config.device)
             for name, spec in (aux_models or {}).items()
         }
-        # Move host-initialized modules onto the configured accelerator before
+        # Move single-device host policies onto the configured accelerator before
         # wrapping in DDP/FSDP/TP so distributed wrappers see GPU parameters.
+        # Policies already placed across multiple devices keep their placement.
         if self._device_type != "cpu" and hasattr(self.policy, "to"):
-            first_param = next(iter(self.policy.parameters()), None)
-            if (
-                first_param is not None
-                and str(first_param.device) != str(self.config.device)
-                and getattr(first_param.device, "type", "") != "meta"
-            ):
+            param_devs = {
+                str(p.device)
+                for p in self.policy.parameters()
+                if getattr(p.device, "type", "") != "meta"
+            }
+            if len(param_devs) == 1 and next(iter(param_devs)) != str(self.config.device):
                 self.policy = self.policy.to(self.config.device)
         # Parallelism can replace parameter objects (tensor parallelism splits
         # a weight into rank-local shards), so it is applied before the
         # optimizer captures the parameter list.
+        if hasattr(self.policy, "enable_gradient_checkpointing"):
+            self.policy.enable_gradient_checkpointing(bool(self.config.gradient_checkpointing))
+        elif hasattr(self.policy, "language_model") and hasattr(
+            self.policy.language_model, "enable_gradient_checkpointing"
+        ):
+            self.policy.language_model.enable_gradient_checkpointing(
+                bool(self.config.gradient_checkpointing)
+            )
         self.policy = self._build_parallel_policy(self.policy)
         params = list(self.policy.parameters())
         self._params = params
@@ -857,7 +866,8 @@ class BaseTrainer:
                 )
             accumulation_cm = self._no_sync() if index < len(spans) - 1 else nullcontext()
             weight = keep / max(total_keep, 1)
-            with accumulation_cm:
+            dev_cm = tp.cuda.device(device) if self._device_type == "cuda" else nullcontext()
+            with dev_cm, accumulation_cm:
                 loss, diag = loss_fn(logits, tensors, **fn_kwargs)
                 weighted = loss * weight
                 (self.scaler.scale(weighted) if self._scaler_enabled else weighted).backward()

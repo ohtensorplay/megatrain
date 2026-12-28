@@ -18,8 +18,10 @@ Looped decoders, and Llama-3 / YaRN / Linear / LongRoPE scaling.
 
 from __future__ import annotations
 
+import gc
 import json
 import shutil
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -29,6 +31,10 @@ import tensorplay.nn.functional as F
 from megainfer.contracts.geometry import CausalLMGeometry
 from megainfer.contracts.quant import dequantize_fp8_blockwise as _dequantize_fp8
 from megainfer.contracts.rotary import RotaryCache
+
+from ..pipeline import StagePlacement
+from .mtp import MTPOutput, MultiTokenPredictionHead, load_mtp_weights
+from .qwen4 import chunk_gated_delta_rule
 
 GenericCausalLMConfig = CausalLMGeometry
 GenericTrainingRotary = RotaryCache
@@ -86,14 +92,20 @@ def _make_norm(
 
 
 _CAUSAL_MASKS: dict[tuple[int, str, str], Any] = {}
+_CAUSAL_MASK_CACHE_MAX = 8
 
 
 def _causal_mask(length: int, dtype: Any, device: Any) -> Any:
     key = (length, str(dtype), str(device))
     mask = _CAUSAL_MASKS.get(key)
     if mask is None:
-        rows = [[0.0 if j <= i else -1e4 for j in range(length)] for i in range(length)]
-        mask = tp.tensor(rows, dtype=dtype).to(device)
+        if len(_CAUSAL_MASKS) >= _CAUSAL_MASK_CACHE_MAX:
+            _CAUSAL_MASKS.pop(next(iter(_CAUSAL_MASKS)))
+        idx = tp.arange(0, length, device=device)
+        allowed = idx.unsqueeze(0) <= idx.unsqueeze(1)
+        zero = tp.zeros((1, 1), dtype=dtype, device=device)
+        neg = tp.full((1, 1), -1e4, dtype=dtype, device=device)
+        mask = tp.where(allowed, zero, neg)
         _CAUSAL_MASKS[key] = mask
     return mask
 
@@ -106,6 +118,7 @@ class GenericTrainingAttention(nn.Module):
         *,
         device: Any,
         dtype: Any,
+        empty_experts: bool = False,
     ) -> None:
         super().__init__()
         self.num_heads = config.num_attention_heads
@@ -188,7 +201,10 @@ class GenericTrainingAttention(nn.Module):
         rotary: RotaryCache,
         position_ids: tp.Tensor,
         attention_mask: tp.Tensor,
-    ) -> tp.Tensor:
+        *,
+        past_key_value: tuple[tp.Tensor, tp.Tensor] | None = None,
+        use_cache: bool = False,
+    ) -> tp.Tensor | tuple[tp.Tensor, tuple[tp.Tensor, tp.Tensor]]:
         batch, length, _ = hidden.shape
         q_raw = self.q_proj(hidden)
         attn_gate = None
@@ -233,18 +249,25 @@ class GenericTrainingAttention(nn.Module):
             )
             q = q * scales
 
+        if past_key_value is not None:
+            k = tp.cat((past_key_value[0], k), dim=2)
+            v = tp.cat((past_key_value[1], v), dim=2)
+        present_kv = (k, v) if use_cache else None
+        kv_length = int(k.shape[2])
+
         scale = self.attention_multiplier or (self.head_dim**-0.5)
         if self.sinks is not None or self.sliding_window > 0:
             repeats = self.num_heads // self.num_kv_heads
             k_full = k.repeat_interleave(repeats, dim=1) if repeats > 1 else k
             v_full = v.repeat_interleave(repeats, dim=1) if repeats > 1 else v
-            q_pos = tp.arange(length, device=hidden.device).unsqueeze(1)
-            kv_pos = tp.arange(length, device=hidden.device).unsqueeze(0)
+            q_offset = kv_length - length
+            q_pos = (tp.arange(length, device=hidden.device) + q_offset).unsqueeze(1)
+            kv_pos = tp.arange(kv_length, device=hidden.device).unsqueeze(0)
             allowed = kv_pos <= q_pos
             if self.sliding_window > 0:
                 allowed = allowed & (kv_pos > (q_pos - self.sliding_window))
-            pad_ok = attention_mask.to(tp.bool).reshape(batch, 1, 1, length)
-            allowed = allowed.reshape(1, 1, length, length) & pad_ok
+            pad_ok = attention_mask.to(tp.bool).reshape(batch, 1, 1, kv_length)
+            allowed = allowed.reshape(1, 1, length, kv_length) & pad_ok
             scores = (q.float() @ k_full.float().transpose(-2, -1)) * scale
             scores = tp.where(allowed, scores, tp.full_like(scores, -1e9))
             if self.sinks is not None:
@@ -263,18 +286,43 @@ class GenericTrainingAttention(nn.Module):
                 attended = tp.nn.parallel.context_parallel_attention(
                     q, k, v, cp_group, is_causal=True
                 )
+            elif use_cache and past_key_value is not None and length == 1:
+                sdpa_kwargs: dict[str, Any] = {"is_causal": False, "enable_gqa": True}
+                if not getattr(self, "_unpadded_fast_path", False):
+                    sdpa_kwargs["attn_mask"] = (
+                        (1.0 - attention_mask.to(hidden.dtype)) * -1e4
+                    ).reshape(batch, 1, 1, kv_length)
+                if self.attention_multiplier:
+                    sdpa_kwargs["scale"] = self.attention_multiplier
+                attended = F.scaled_dot_product_attention(q, k, v, **sdpa_kwargs)
+            elif getattr(self, "_unpadded_fast_path", False):
+                sdpa_kwargs = {"is_causal": True, "enable_gqa": True}
+                if self.attention_multiplier:
+                    sdpa_kwargs["scale"] = self.attention_multiplier
+                attended = F.scaled_dot_product_attention(q, k, v, **sdpa_kwargs)
             else:
                 causal = _causal_mask(length, hidden.dtype, hidden.device)
+                if kv_length > length:
+                    prefix_zeros = tp.zeros(
+                        (length, kv_length - length), dtype=hidden.dtype, device=hidden.device
+                    )
+                    causal = tp.cat((prefix_zeros, causal), dim=1)
                 padding = (1.0 - attention_mask.to(hidden.dtype)) * -1e4
-                mask = causal.reshape(1, 1, length, length) + padding.reshape(batch, 1, 1, length)
-                sdpa_kwargs: dict[str, Any] = {"attn_mask": mask, "enable_gqa": True}
+                mask = causal.reshape(1, 1, length, kv_length) + padding.reshape(
+                    batch, 1, 1, kv_length
+                )
+                sdpa_kwargs = {"attn_mask": mask, "enable_gqa": True}
                 if self.attention_multiplier:
                     sdpa_kwargs["scale"] = self.attention_multiplier
                 attended = F.scaled_dot_product_attention(q, k, v, **sdpa_kwargs)
         flat = attended.transpose(1, 2).reshape(batch, length, -1)
         if attn_gate is not None:
             flat = flat * tp.sigmoid(attn_gate)
-        return self.o_proj(flat)
+        out = self.o_proj(flat)
+        if use_cache:
+            assert present_kv is not None
+            return out, present_kv
+        return out
 
 
 class GenericTrainingMLA(nn.Module):
@@ -392,12 +440,17 @@ class GenericTrainingMLA(nn.Module):
             )
             v = tp.cat((v, pad_v), dim=-1)
 
-        causal = _causal_mask(length, hidden.dtype, hidden.device)
-        padding = (1.0 - attention_mask.to(hidden.dtype)) * -1e4
-        mask = causal.reshape(1, 1, length, length) + padding.reshape(batch, 1, 1, length)
-        attended = F.scaled_dot_product_attention(
-            q, k, v, attn_mask=mask, scale=self.attention_multiplier
-        )
+        if getattr(self, "_unpadded_fast_path", False):
+            attended = F.scaled_dot_product_attention(
+                q, k, v, is_causal=True, scale=self.attention_multiplier
+            )
+        else:
+            causal = _causal_mask(length, hidden.dtype, hidden.device)
+            padding = (1.0 - attention_mask.to(hidden.dtype)) * -1e4
+            mask = causal.reshape(1, 1, length, length) + padding.reshape(batch, 1, 1, length)
+            attended = F.scaled_dot_product_attention(
+                q, k, v, attn_mask=mask, scale=self.attention_multiplier
+            )
         if attn_dim > self.v_head_dim:
             attended = attended[..., : self.v_head_dim]
         return self.o_proj(attended.transpose(1, 2).reshape(batch, length, -1))
@@ -479,13 +532,43 @@ class GenericTrainingPlainMLP(nn.Module):
 class GenericTrainingMoE(nn.Module):
     """Differentiable top-k routed MoE (softmax or DeepSeek-V3 sigmoid+bias) + shared expert."""
 
-    def __init__(self, config: CausalLMGeometry, *, device: Any, dtype: Any) -> None:
+    def __init__(
+        self,
+        config: CausalLMGeometry,
+        *,
+        device: Any,
+        dtype: Any,
+        empty_experts: bool = False,
+    ) -> None:
         super().__init__()
+        self.hidden_size = int(config.hidden_size)
+        self.moe_intermediate_size = int(config.moe_intermediate_size)
         self.num_experts = config.num_experts
         self.top_k = config.experts_per_token
         self.norm_topk_prob = config.norm_topk_prob
         self.scoring_func = config.moe_scoring_func
         self.routed_scaling_factor = config.routed_scaling_factor
+        self.uses_gelu = config.uses_gelu
+        self.swiglu_limit = config.swiglu_limit
+        self.moe_expert_bias = config.moe_expert_bias
+        self._packed_w_gate_up: tp.Tensor | None = None
+        self._packed_w_down: tp.Tensor | None = None
+        self._packed_base_quant: str | None = None  # "w4a16" | "fp8"
+        self._packed_w4_group_size: int = 128
+        self._packed_adapter_kind: str | None = None  # "lora" | "dora"
+        self._packed_adapter_scaling: float = 1.0
+        self._packed_adapter_rank: int = 0
+        self.packed_lora_A_gu: nn.Parameter | None = None
+        self.packed_lora_B_g: nn.Parameter | None = None
+        self.packed_lora_B_u: nn.Parameter | None = None
+        self.packed_lora_A_d: nn.Parameter | None = None
+        self.packed_lora_B_d: nn.Parameter | None = None
+        self.packed_dora_mag_g: nn.Parameter | None = None
+        self.packed_dora_mag_u: nn.Parameter | None = None
+        self.packed_dora_mag_d: nn.Parameter | None = None
+        self._packed_base_norm_sq_g: tp.Tensor | None = None
+        self._packed_base_norm_sq_u: tp.Tensor | None = None
+        self._packed_base_norm_sq_d: tp.Tensor | None = None
         self.group = None
         self.world = 1
         self.rank = 0
@@ -508,7 +591,9 @@ class GenericTrainingMoE(nn.Module):
                 tp.zeros(config.num_experts, device=device, dtype=dtype)
             )
         self.experts = nn.ModuleList(
-            [
+            []
+            if empty_experts
+            else [
                 GenericTrainingMLP(
                     config.hidden_size,
                     config.moe_intermediate_size,
@@ -563,10 +648,1024 @@ class GenericTrainingMoE(nn.Module):
         self.local_experts = local
         self.expert_start = start
         self.experts = self.experts[start : start + local]
+        self._packed_w_gate_up = None
+        self._packed_w_down = None
+
+    def pack_frozen_experts(self) -> bool:
+        """Pack frozen expert base weights into contiguous 3D buffers for ``F.grouped_mm``.
+
+        Rebinds each expert's base ``nn.Linear.weight`` to a zero-copy slice view of the
+        packed 3D tensor so steady-state VRAM overhead is exactly 0 bytes while eliminating
+        the 160-expert Python dispatch loop on CUDA.
+        """
+        if (
+            self.uses_gelu
+            or self.swiglu_limit > 0.0
+            or self.moe_expert_bias
+            or self.local_experts < 2
+        ):
+            return False
+
+        def _base_linear(proj: Any) -> nn.Linear | None:
+            if isinstance(proj, nn.Linear):
+                return proj
+            base = getattr(proj, "base", None)
+            if isinstance(base, nn.Linear):
+                return base
+            return None
+
+        gate_linears: list[nn.Linear] = []
+        up_linears: list[nn.Linear] = []
+        down_linears: list[nn.Linear] = []
+        for exp in self.experts:
+            g_l = _base_linear(exp.gate_proj)
+            u_l = _base_linear(exp.up_proj)
+            d_l = _base_linear(exp.down_proj)
+            if g_l is None or u_l is None or d_l is None:
+                return False
+            if g_l.bias is not None or u_l.bias is not None or d_l.bias is not None:
+                return False
+            if g_l.weight.requires_grad or u_l.weight.requires_grad or d_l.weight.requires_grad:
+                return False
+            gate_linears.append(g_l)
+            up_linears.append(u_l)
+            down_linears.append(d_l)
+
+        with tp.no_grad():
+            inter = int(gate_linears[0].weight.shape[0])
+            w_gu = (
+                tp.stack(
+                    [
+                        tp.cat((g.weight.detach(), u.weight.detach()), dim=0)
+                        for g, u in zip(gate_linears, up_linears, strict=True)
+                    ]
+                )
+                .transpose(1, 2)
+                .contiguous()
+            )
+            w_dn = tp.stack([d.weight.detach() for d in down_linears]).transpose(1, 2).contiguous()
+            # Rebind each frozen base weight to a zero-copy slice view so the scattered
+            # per-expert tensors can be freed immediately (0 bytes steady-state overhead).
+            for idx in range(self.local_experts):
+                gate_linears[idx].weight = nn.Parameter(
+                    w_gu[idx, :, :inter].t(), requires_grad=False
+                )
+                up_linears[idx].weight = nn.Parameter(w_gu[idx, :, inter:].t(), requires_grad=False)
+                down_linears[idx].weight = nn.Parameter(w_dn[idx].t(), requires_grad=False)
+
+        self._packed_w_gate_up = w_gu
+        self._packed_w_down = w_dn
+        return True
+
+    def pack_frozen_experts_quantized(
+        self,
+        quant_mode: str = "w4a16",
+        *,
+        group_size: int = 128,
+    ) -> bool:
+        """Pack frozen expert bases into compact 3D quantized CUDA-ready buffers (W4A16 or FP8).
+
+        Releases all scattered per-expert BF16 base weights immediately after packing so
+        15B MoE models fit comfortably inside a single 22.5 GB L4 / 24 GB RTX 3090 with
+        full ``F.grouped_mm`` Tensor Core throughput.
+        """
+        qmode = quant_mode.lower().strip()
+        if qmode not in ("w4a16", "fp8"):
+            raise ValueError(f"Unsupported quantized MoE mode: {quant_mode!r}")
+        if (
+            self.uses_gelu
+            or self.swiglu_limit > 0.0
+            or self.moe_expert_bias
+            or self.local_experts < 2
+        ):
+            return False
+
+        from megatrain.moe import quantize_3d_fp8, quantize_3d_w4a16
+
+        def _base_linear(proj: Any) -> nn.Linear | None:
+            if isinstance(proj, nn.Linear):
+                return proj
+            base = getattr(proj, "base", None)
+            if isinstance(base, nn.Linear):
+                return base
+            return None
+
+        gate_linears: list[nn.Linear] = []
+        up_linears: list[nn.Linear] = []
+        down_linears: list[nn.Linear] = []
+        for exp in self.experts:
+            g_l = _base_linear(exp.gate_proj)
+            u_l = _base_linear(exp.up_proj)
+            d_l = _base_linear(exp.down_proj)
+            if g_l is None or u_l is None or d_l is None:
+                return False
+            if g_l.bias is not None or u_l.bias is not None or d_l.bias is not None:
+                return False
+            if g_l.weight.requires_grad or u_l.weight.requires_grad or d_l.weight.requires_grad:
+                return False
+            gate_linears.append(g_l)
+            up_linears.append(u_l)
+            down_linears.append(d_l)
+
+        with tp.no_grad():
+            w_gu = (
+                tp.stack(
+                    [
+                        tp.cat((g.weight.detach(), u.weight.detach()), dim=0)
+                        for g, u in zip(gate_linears, up_linears, strict=True)
+                    ]
+                )
+                .transpose(1, 2)
+                .contiguous()
+            )
+            w_dn = tp.stack([d.weight.detach() for d in down_linears]).transpose(1, 2).contiguous()
+
+            orig_dev = w_gu.device
+            # Accelerate quantization on CUDA when available (~250x faster than CPU for 15B+ MoE)
+            q_dev = (
+                tp.device("cuda")
+                if (orig_dev.type == "cpu" and tp.cuda.is_available())
+                else orig_dev
+            )
+            if q_dev != orig_dev:
+                w_gu = w_gu.to(q_dev)
+                w_dn = w_dn.to(q_dev)
+
+            if qmode == "w4a16":
+                q_gu, s_gu = quantize_3d_w4a16(w_gu, group_size=group_size)
+                q_dn, s_dn = quantize_3d_w4a16(w_dn, group_size=group_size)
+                if q_dev != orig_dev:
+                    q_gu, s_gu = q_gu.to(orig_dev), s_gu.to(orig_dev)
+                    q_dn, s_dn = q_dn.to(orig_dev), s_dn.to(orig_dev)
+                self.register_buffer("_packed_w4_gu", q_gu)
+                self.register_buffer("_packed_w4_s_gu", s_gu)
+                self.register_buffer("_packed_w4_dn", q_dn)
+                self.register_buffer("_packed_w4_s_dn", s_dn)
+                self._packed_w4_group_size = int(group_size)
+            else:
+                fp8_gu, s_gu = quantize_3d_fp8(w_gu)
+                fp8_dn, s_dn = quantize_3d_fp8(w_dn)
+                if q_dev != orig_dev:
+                    fp8_gu, s_gu = fp8_gu.to(orig_dev), s_gu.to(orig_dev)
+                    fp8_dn, s_dn = fp8_dn.to(orig_dev), s_dn.to(orig_dev)
+                self.register_buffer("_packed_fp8_gu", fp8_gu)
+                self.register_buffer("_packed_fp8_s_gu", s_gu)
+                self.register_buffer("_packed_fp8_dn", fp8_dn)
+                self.register_buffer("_packed_fp8_s_dn", s_dn)
+
+            del w_gu, w_dn
+            if q_dev.type == "cuda" and orig_dev.type == "cpu":
+                tp.cuda.empty_cache()
+            empty_dev = gate_linears[0].weight.device
+            empty_dt = gate_linears[0].weight.dtype
+            for idx in range(self.local_experts):
+                gate_linears[idx].weight = nn.Parameter(
+                    tp.empty((0,), dtype=empty_dt, device=empty_dev), requires_grad=False
+                )
+                up_linears[idx].weight = nn.Parameter(
+                    tp.empty((0,), dtype=empty_dt, device=empty_dev), requires_grad=False
+                )
+                down_linears[idx].weight = nn.Parameter(
+                    tp.empty((0,), dtype=empty_dt, device=empty_dev), requires_grad=False
+                )
+
+        self._packed_w_gate_up = None
+        self._packed_w_down = None
+        self._packed_base_quant = qmode
+        return True
+
+    def init_packed_lora(
+        self,
+        *,
+        rank: int,
+        scaling: float,
+        device: Any,
+        dtype: Any,
+        adapter_state: Any | None = None,
+        moe_prefix: str = "",
+    ) -> bool:
+        """Initialize 3D packed LoRA parameters on ``device`` without per-expert Linears."""
+        from tensorplay.nn import init as nn_init
+
+        e_cnt = int(self.local_experts)
+        h_dim = int(self.hidden_size)
+        i_dim = int(self.moe_intermediate_size)
+        r = int(rank)
+        with tp.no_grad():
+            a_g = tp.empty((e_cnt, r, h_dim), device=device, dtype=dtype)
+            a_u = tp.empty((e_cnt, r, h_dim), device=device, dtype=dtype)
+            a_d = tp.empty((e_cnt, r, i_dim), device=device, dtype=dtype)
+            for idx in range(e_cnt):
+                nn_init.kaiming_uniform_(a_g[idx], a=5**0.5)
+                nn_init.kaiming_uniform_(a_u[idx], a=5**0.5)
+                nn_init.kaiming_uniform_(a_d[idx], a=5**0.5)
+            a_gu = tp.cat((a_g.transpose(1, 2), a_u.transpose(1, 2)), dim=-1).contiguous()
+            a_d_t = a_d.transpose(1, 2).contiguous()
+            self.packed_lora_A_gu = nn.Parameter(a_gu, requires_grad=True)
+            self.packed_lora_B_g = nn.Parameter(
+                tp.zeros((e_cnt, r, i_dim), device=device, dtype=dtype), requires_grad=True
+            )
+            self.packed_lora_B_u = nn.Parameter(
+                tp.zeros((e_cnt, r, i_dim), device=device, dtype=dtype), requires_grad=True
+            )
+            self.packed_lora_A_d = nn.Parameter(a_d_t, requires_grad=True)
+            self.packed_lora_B_d = nn.Parameter(
+                tp.zeros((e_cnt, r, h_dim), device=device, dtype=dtype), requires_grad=True
+            )
+        self._packed_adapter_kind = "lora"
+        self._packed_adapter_scaling = float(scaling)
+        self._packed_adapter_rank = r
+        if adapter_state is not None and hasattr(adapter_state, "packed_moes"):
+            adapter_state.packed_moes[moe_prefix] = self
+        return True
+
+    def pack_experts_and_adapters(
+        self,
+        *,
+        pack_adapters: bool = True,
+        adapter_state: Any | None = None,
+        moe_prefix: str = "",
+        base_quant: str | None = None,
+        group_size: int = 128,
+    ) -> bool:
+        """Pack frozen expert bases (BF16/FP8/W4A16) and optional LoRA/DoRA adapters into 3D.
+
+        Eliminates 160-way ``tp.stack`` / ``unstack`` autograd overhead and shrinks MoE adapter
+        optimizer state from ``O(3 * E)`` tiny scattered tensors to 5–8 contiguous 3D parameters,
+        while preserving 100% PEFT-compatible export via :meth:`export_packed_adapter_state`.
+        """
+        if base_quant is not None:
+            if not self.pack_frozen_experts_quantized(base_quant, group_size=group_size):
+                return False
+        else:
+            if not self.pack_frozen_experts():
+                return False
+        if not pack_adapters:
+            return True
+        from megatrain.lora.base import LoRALinear
+        from megatrain.lora.dora import DoRALinear
+
+        e0 = self.experts[0]
+        if not isinstance(e0.gate_proj, (LoRALinear, DoRALinear)):
+            return True
+        if base_quant is None and e0.gate_proj.lora_A.device.type != "cuda":
+            return True
+        is_dora = isinstance(e0.gate_proj, DoRALinear)
+        if base_quant is not None and is_dora:
+            return True
+        cls_exp = DoRALinear if is_dora else LoRALinear
+        if not all(
+            isinstance(p, cls_exp)
+            and isinstance(p.base, nn.Linear)
+            and p.dropout is None
+            and p.base.bias is None
+            for e in self.experts
+            for p in (e.gate_proj, e.up_proj, e.down_proj)
+        ):
+            return True
+
+        g_projs = [e.gate_proj for e in self.experts]
+        u_projs = [e.up_proj for e in self.experts]
+        d_projs = [e.down_proj for e in self.experts]
+        rank = int(g_projs[0].lora_A.shape[0])
+        scaling = float(g_projs[0].scaling)
+        if any(
+            int(p.lora_A.shape[0]) != rank or float(p.scaling) != scaling
+            for p in (*g_projs, *u_projs, *d_projs)
+        ):
+            return True
+
+        with tp.no_grad():
+            # A_gu: [E, H, 2*r], B_g/B_u: [E, r, I], A_d: [E, I, r], B_d: [E, r, H]
+            a_g = tp.stack([p.lora_A.detach() for p in g_projs]).transpose(1, 2)  # [E, H, r]
+            a_u = tp.stack([p.lora_A.detach() for p in u_projs]).transpose(1, 2)  # [E, H, r]
+            a_gu = tp.cat((a_g, a_u), dim=-1).contiguous()
+            b_g = tp.stack([p.lora_B.detach() for p in g_projs]).transpose(1, 2).contiguous()
+            b_u = tp.stack([p.lora_B.detach() for p in u_projs]).transpose(1, 2).contiguous()
+            a_d = tp.stack([p.lora_A.detach() for p in d_projs]).transpose(1, 2).contiguous()
+            b_d = tp.stack([p.lora_B.detach() for p in d_projs]).transpose(1, 2).contiguous()
+
+            self.packed_lora_A_gu = nn.Parameter(a_gu, requires_grad=True)
+            self.packed_lora_B_g = nn.Parameter(b_g, requires_grad=True)
+            self.packed_lora_B_u = nn.Parameter(b_u, requires_grad=True)
+            self.packed_lora_A_d = nn.Parameter(a_d, requires_grad=True)
+            self.packed_lora_B_d = nn.Parameter(b_d, requires_grad=True)
+
+            if is_dora:
+                self.packed_dora_mag_g = nn.Parameter(
+                    tp.stack([p.magnitude.detach() for p in g_projs]).contiguous(),
+                    requires_grad=True,
+                )
+                self.packed_dora_mag_u = nn.Parameter(
+                    tp.stack([p.magnitude.detach() for p in u_projs]).contiguous(),
+                    requires_grad=True,
+                )
+                self.packed_dora_mag_d = nn.Parameter(
+                    tp.stack([p.magnitude.detach() for p in d_projs]).contiguous(),
+                    requires_grad=True,
+                )
+                self._packed_base_norm_sq_g = (
+                    tp.stack([p._base_weight_norm_sq.detach() for p in g_projs])
+                    .to(tp.float32)
+                    .contiguous()
+                )
+                self._packed_base_norm_sq_u = (
+                    tp.stack([p._base_weight_norm_sq.detach() for p in u_projs])
+                    .to(tp.float32)
+                    .contiguous()
+                )
+                self._packed_base_norm_sq_d = (
+                    tp.stack([p._base_weight_norm_sq.detach() for p in d_projs])
+                    .to(tp.float32)
+                    .contiguous()
+                )
+
+            # Freeze & release old scattered per-expert adapter storage so optimizer/backward/VRAM
+            # only hold the 5–8 contiguous 3D packed parameters.
+            empty_dev = g_projs[0].lora_A.device
+            empty_dt = g_projs[0].lora_A.dtype
+            for p in (*g_projs, *u_projs, *d_projs):
+                p.lora_A = nn.Parameter(
+                    tp.empty((0,), dtype=empty_dt, device=empty_dev), requires_grad=False
+                )
+                p.lora_B = nn.Parameter(
+                    tp.empty((0,), dtype=empty_dt, device=empty_dev), requires_grad=False
+                )
+                if is_dora:
+                    p.magnitude = nn.Parameter(
+                        tp.empty((0,), dtype=empty_dt, device=empty_dev), requires_grad=False
+                    )
+
+        self._packed_adapter_kind = "dora" if is_dora else "lora"
+        self._packed_adapter_scaling = scaling
+        self._packed_adapter_rank = rank
+
+        if adapter_state is not None and hasattr(adapter_state, "layers"):
+            prefix_dot = f"{moe_prefix}.experts." if moe_prefix else "experts."
+            for key in [k for k in list(adapter_state.layers) if k.startswith(prefix_dot)]:
+                del adapter_state.layers[key]
+            if hasattr(adapter_state, "packed_moes"):
+                adapter_state.packed_moes[moe_prefix] = self
+        return True
+
+    def packed_adapter_param_groups(self) -> tuple[list[nn.Parameter], list[nn.Parameter]]:
+        """Return ``(a_and_mag_params, b_params)`` for LoRA+ / DoRA optimizers."""
+        if self._packed_adapter_kind is None:
+            return [], []
+        assert self.packed_lora_A_gu is not None and self.packed_lora_A_d is not None
+        assert (
+            self.packed_lora_B_g is not None
+            and self.packed_lora_B_u is not None
+            and self.packed_lora_B_d is not None
+        )
+        a_group: list[nn.Parameter] = [self.packed_lora_A_gu, self.packed_lora_A_d]
+        if self._packed_adapter_kind == "dora":
+            assert (
+                self.packed_dora_mag_g is not None
+                and self.packed_dora_mag_u is not None
+                and self.packed_dora_mag_d is not None
+            )
+            a_group.extend((self.packed_dora_mag_g, self.packed_dora_mag_u, self.packed_dora_mag_d))
+        b_group: list[nn.Parameter] = [
+            self.packed_lora_B_g,
+            self.packed_lora_B_u,
+            self.packed_lora_B_d,
+        ]
+        return a_group, b_group
+
+    def export_packed_adapter_state(self, moe_prefix: str) -> dict[str, tp.Tensor]:
+        """Slice contiguous 3D packed MoE adapters back into standard PEFT-compatible keys."""
+        if self._packed_adapter_kind is None:
+            return {}
+        assert self.packed_lora_A_gu is not None and self.packed_lora_A_d is not None
+        assert (
+            self.packed_lora_B_g is not None
+            and self.packed_lora_B_u is not None
+            and self.packed_lora_B_d is not None
+        )
+        out: dict[str, tp.Tensor] = {}
+        r = self._packed_adapter_rank
+        p_base = f"{moe_prefix}.experts" if moe_prefix else "experts"
+        is_dora = self._packed_adapter_kind == "dora"
+        for local_idx in range(self.local_experts):
+            e_idx = self.expert_start + local_idx
+            ep = f"{p_base}.{e_idx}"
+            out[f"{ep}.gate_proj.lora_A.default.weight"] = (
+                self.packed_lora_A_gu.data[local_idx, :, :r].t().contiguous()
+            )
+            out[f"{ep}.gate_proj.lora_B.default.weight"] = (
+                self.packed_lora_B_g.data[local_idx].t().contiguous()
+            )
+            out[f"{ep}.up_proj.lora_A.default.weight"] = (
+                self.packed_lora_A_gu.data[local_idx, :, r:].t().contiguous()
+            )
+            out[f"{ep}.up_proj.lora_B.default.weight"] = (
+                self.packed_lora_B_u.data[local_idx].t().contiguous()
+            )
+            out[f"{ep}.down_proj.lora_A.default.weight"] = (
+                self.packed_lora_A_d.data[local_idx].t().contiguous()
+            )
+            out[f"{ep}.down_proj.lora_B.default.weight"] = (
+                self.packed_lora_B_d.data[local_idx].t().contiguous()
+            )
+            if is_dora:
+                assert (
+                    self.packed_dora_mag_g is not None
+                    and self.packed_dora_mag_u is not None
+                    and self.packed_dora_mag_d is not None
+                )
+                out[f"{ep}.gate_proj.lora_magnitude_vector.default.weight"] = (
+                    self.packed_dora_mag_g.data[local_idx].contiguous()
+                )
+                out[f"{ep}.up_proj.lora_magnitude_vector.default.weight"] = (
+                    self.packed_dora_mag_u.data[local_idx].contiguous()
+                )
+                out[f"{ep}.down_proj.lora_magnitude_vector.default.weight"] = (
+                    self.packed_dora_mag_d.data[local_idx].contiguous()
+                )
+        return out
+
+    def load_packed_adapter_state(
+        self,
+        moe_prefix: str,
+        weights: Any,
+        *,
+        strict: bool = True,
+    ) -> int:
+        """Restore standard PEFT-named LoRA/DoRA tensors back into 3D packed MoE parameters."""
+        if self._packed_adapter_kind is None:
+            return 0
+        assert self.packed_lora_A_gu is not None and self.packed_lora_A_d is not None
+        assert (
+            self.packed_lora_B_g is not None
+            and self.packed_lora_B_u is not None
+            and self.packed_lora_B_d is not None
+        )
+        r = self._packed_adapter_rank
+        p_base = f"{moe_prefix}.experts" if moe_prefix else "experts"
+        is_dora = self._packed_adapter_kind == "dora"
+        loaded = 0
+        missing: list[str] = []
+        with tp.no_grad():
+            for local_idx in range(self.local_experts):
+                e_idx = self.expert_start + local_idx
+                ep = f"{p_base}.{e_idx}"
+                entries = [
+                    (
+                        f"{ep}.gate_proj.lora_A.default.weight",
+                        self.packed_lora_A_gu,
+                        (local_idx, slice(None), slice(0, r)),
+                        True,
+                    ),
+                    (
+                        f"{ep}.gate_proj.lora_B.default.weight",
+                        self.packed_lora_B_g,
+                        (local_idx,),
+                        True,
+                    ),
+                    (
+                        f"{ep}.up_proj.lora_A.default.weight",
+                        self.packed_lora_A_gu,
+                        (local_idx, slice(None), slice(r, 2 * r)),
+                        True,
+                    ),
+                    (
+                        f"{ep}.up_proj.lora_B.default.weight",
+                        self.packed_lora_B_u,
+                        (local_idx,),
+                        True,
+                    ),
+                    (
+                        f"{ep}.down_proj.lora_A.default.weight",
+                        self.packed_lora_A_d,
+                        (local_idx,),
+                        True,
+                    ),
+                    (
+                        f"{ep}.down_proj.lora_B.default.weight",
+                        self.packed_lora_B_d,
+                        (local_idx,),
+                        True,
+                    ),
+                ]
+                if is_dora:
+                    assert (
+                        self.packed_dora_mag_g is not None
+                        and self.packed_dora_mag_u is not None
+                        and self.packed_dora_mag_d is not None
+                    )
+                    entries.extend(
+                        [
+                            (
+                                f"{ep}.gate_proj.lora_magnitude_vector.default.weight",
+                                self.packed_dora_mag_g,
+                                (local_idx,),
+                                False,
+                            ),
+                            (
+                                f"{ep}.up_proj.lora_magnitude_vector.default.weight",
+                                self.packed_dora_mag_u,
+                                (local_idx,),
+                                False,
+                            ),
+                            (
+                                f"{ep}.down_proj.lora_magnitude_vector.default.weight",
+                                self.packed_dora_mag_d,
+                                (local_idx,),
+                                False,
+                            ),
+                        ]
+                    )
+                for key, param, idx_spec, do_t in entries:
+                    val = weights.get(key)
+                    if val is None:
+                        missing.append(key)
+                        continue
+                    src = val.t() if do_t else val
+                    param.data[idx_spec].copy_(src.to(device=param.device, dtype=param.dtype))
+                    loaded += 1
+        if strict and missing:
+            raise ValueError(f"Packed MoE adapter state missing {len(missing)} keys: {missing[:4]}")
+        return loaded
+
+    @staticmethod
+    def _packed_dora_scale(
+        a_ehr: tp.Tensor,
+        b_eri: tp.Tensor,
+        mag_ei: tp.Tensor,
+        base_sq_ei: tp.Tensor,
+        w_base_ehi: tp.Tensor,
+        scaling: float,
+    ) -> tp.Tensor:
+        """Zero-stack batched low-rank DoRA ``magnitude / ||W + s BA||_2`` for 3D adapters."""
+        with tp.no_grad():
+            a_erh = a_ehr.detach().transpose(1, 2)  # [E, r, in]
+            aw = tp.bmm(a_erh.to(w_base_ehi.dtype), w_base_ehi).to(tp.float32)  # [E, r, out]
+            a_f = a_erh.to(tp.float32)
+            b_f = b_eri.detach().to(tp.float32)  # [E, r, out]
+            aa_t = tp.bmm(a_f, a_f.transpose(1, 2))  # [E, r, r]
+            cross = (b_f * aw).sum(dim=1)  # [E, out]
+            delta_sq = (tp.bmm(aa_t, b_f) * b_f).sum(dim=1)  # [E, out]
+            denom = (
+                (
+                    base_sq_ei.to(device=b_f.device, dtype=tp.float32)
+                    + (2.0 * scaling) * cross
+                    + (scaling * scaling) * delta_sq
+                )
+                .clamp(min=1.0e-12)
+                .sqrt()
+            )
+        return mag_ei / denom.to(mag_ei.dtype)
+
+    def _classify_grouped_cuda_mode(self) -> str | None:
+        """Detect which fused CUDA Grouped-GEMM kernel path applies to ``self.experts``."""
+        if (
+            self.uses_gelu
+            or self.swiglu_limit > 0.0
+            or self.moe_expert_bias
+            or self.local_experts < 2
+        ):
+            return None
+        if self._packed_base_quant == "w4a16" and getattr(self, "_packed_w4_gu", None) is not None:
+            return (
+                "lora_packed_3d_w4a16"
+                if self._packed_adapter_kind == "lora"
+                else "plain_frozen_w4a16"
+            )
+        if self._packed_base_quant == "fp8" and getattr(self, "_packed_fp8_gu", None) is not None:
+            return (
+                "lora_packed_3d_fp8" if self._packed_adapter_kind == "lora" else "plain_frozen_fp8"
+            )
+        if (
+            self._packed_adapter_kind is not None
+            and self._packed_w_gate_up is not None
+            and self._packed_w_down is not None
+        ):
+            return "dora_packed_3d" if self._packed_adapter_kind == "dora" else "lora_packed_3d"
+        from megatrain.lora.base import LoRALinear
+        from megatrain.lora.dora import DoRALinear
+
+        e0 = self.experts[0]
+        if (
+            isinstance(e0.gate_proj, nn.Linear)
+            and isinstance(e0.up_proj, nn.Linear)
+            and isinstance(e0.down_proj, nn.Linear)
+            and all(
+                isinstance(e.gate_proj, nn.Linear)
+                and isinstance(e.up_proj, nn.Linear)
+                and isinstance(e.down_proj, nn.Linear)
+                for e in self.experts
+            )
+        ):
+            any_grad = any(
+                e.gate_proj.weight.requires_grad
+                or e.up_proj.weight.requires_grad
+                or e.down_proj.weight.requires_grad
+                for e in self.experts
+            )
+            return "plain_trainable" if any_grad else "plain_frozen"
+        if isinstance(e0.gate_proj, (LoRALinear, DoRALinear)):
+            is_dora = isinstance(e0.gate_proj, DoRALinear)
+            cls_expected = DoRALinear if is_dora else LoRALinear
+            if all(
+                isinstance(p, cls_expected)
+                and isinstance(p.base, nn.Linear)
+                and p.dropout is None
+                and p.base.bias is None
+                for e in self.experts
+                for p in (e.gate_proj, e.up_proj, e.down_proj)
+            ):
+                return "dora_grouped" if is_dora else "lora_grouped"
+        return None
+
+    @staticmethod
+    def _batched_dora_scale(
+        projs: Sequence[Any],
+        w_base_ehi: tp.Tensor,
+    ) -> tp.Tensor:
+        """Compute low-rank DoRA ``magnitude / ||W + s BA||_2`` for E experts in 2 bmm calls."""
+        a_stack = tp.stack([p.lora_A.detach() for p in projs])  # [E, r, in]
+        b_f = tp.stack([p.lora_B.detach() for p in projs]).to(tp.float32)  # [E, out, r]
+        mag = tp.stack([p.magnitude for p in projs])  # [E, out] (requires_grad!)
+        base_sq = tp.stack([p._base_weight_norm_sq for p in projs]).to(
+            device=b_f.device, dtype=tp.float32
+        )
+        s = float(projs[0].scaling)
+        with tp.no_grad():
+            # w_base_ehi is [E, in, out]; A @ W_T -> [E, r, out]
+            aw = tp.bmm(a_stack.to(w_base_ehi.dtype), w_base_ehi).to(tp.float32)
+            a_f = a_stack.to(tp.float32)
+            aa_t = tp.bmm(a_f, a_f.transpose(1, 2))  # [E, r, r]
+            cross = (b_f * aw.transpose(1, 2)).sum(dim=-1)  # [E, out]
+            delta_sq = (tp.bmm(b_f, aa_t) * b_f).sum(dim=-1)  # [E, out]
+            denom = (base_sq + (2.0 * s) * cross + (s * s) * delta_sq).clamp(min=1.0e-12).sqrt()
+        return mag / denom.to(mag.dtype)
+
+    def _forward_grouped_cuda(
+        self,
+        mode: str,
+        x_sorted: tp.Tensor,
+        local_sorted_e: tp.Tensor,
+        local_offs: tp.Tensor,
+        local_counts: tp.Tensor | None = None,
+    ) -> tp.Tensor:
+        from megatrain.moe import (
+            _get_triton_grouped_scale,
+            _GroupedMM,
+            _GroupedMMFrozenFP8Weight,
+            _GroupedMMFrozenW4A16Weight,
+            _GroupedMMFrozenWeight,
+            _GroupedRowScale,
+            dequantize_3d_fp8,
+            dequantize_3d_w4a16,
+        )
+
+        use_triton_scale = _get_triton_grouped_scale() is not None
+        grad_on = tp.is_grad_enabled()
+
+        def _mm_train(x_in: tp.Tensor, w_in: tp.Tensor) -> tp.Tensor:
+            return (
+                _GroupedMM.apply(x_in, w_in, local_offs)
+                if grad_on
+                else F.grouped_mm(x_in, w_in, local_offs)
+            )
+
+        dtype = x_sorted.dtype
+        if mode in (
+            "plain_frozen_w4a16",
+            "lora_packed_3d_w4a16",
+            "plain_frozen_fp8",
+            "lora_packed_3d_fp8",
+        ):
+            # Active-expert sparse compaction during no-grad decode/rollout:
+            # When only a small subset of E experts received tokens (e.g. 16/160 at B=1),
+            # dequantize & GEMM ONLY active experts (5x-10x less HBM traffic, bit-identical).
+            active_e: tp.Tensor | None = None
+            eff_offs = local_offs
+            if (
+                (not grad_on)
+                and local_counts is not None
+                and int(x_sorted.shape[0]) <= self.local_experts * 4
+            ):
+                nz = local_counts.nonzero().reshape(-1)
+                if 0 < int(nz.shape[0]) < self.local_experts:
+                    active_e = nz
+                    eff_offs = local_counts.index_select(0, active_e).cumsum(0).to(tp.int32)
+
+            def _sel(t: tp.Tensor) -> tp.Tensor:
+                return t.index_select(0, active_e) if active_e is not None else t
+
+            def _mm_eff(x_in: tp.Tensor, w_in: tp.Tensor) -> tp.Tensor:
+                return (
+                    _GroupedMM.apply(x_in, w_in, eff_offs)
+                    if grad_on
+                    else F.grouped_mm(x_in, _sel(w_in), eff_offs)
+                )
+
+            if "w4a16" in mode:
+                q_gu = self._packed_w4_gu
+                s_gu = self._packed_w4_s_gu
+                q_dn = self._packed_w4_dn
+                s_dn = self._packed_w4_s_dn
+                gs = self._packed_w4_group_size
+                if grad_on:
+                    gu_base = _GroupedMMFrozenW4A16Weight.apply(x_sorted, q_gu, s_gu, eff_offs, gs)
+                else:
+                    w_tmp = dequantize_3d_w4a16(_sel(q_gu), _sel(s_gu), group_size=gs, dtype=dtype)
+                    gu_base = F.grouped_mm(x_sorted, w_tmp, eff_offs)
+                    del w_tmp
+            else:
+                fp8_gu = self._packed_fp8_gu
+                s_gu = self._packed_fp8_s_gu
+                fp8_dn = self._packed_fp8_dn
+                s_dn = self._packed_fp8_s_dn
+                if grad_on:
+                    gu_base = _GroupedMMFrozenFP8Weight.apply(x_sorted, fp8_gu, s_gu, eff_offs)
+                else:
+                    w_tmp = dequantize_3d_fp8(_sel(fp8_gu), _sel(s_gu), dtype=dtype)
+                    gu_base = F.grouped_mm(x_sorted, w_tmp, eff_offs)
+                    del w_tmp
+
+            g_base, u_base = gu_base.chunk(2, dim=-1)
+            if mode.startswith("lora_packed_3d"):
+                assert self.packed_lora_A_gu is not None and self.packed_lora_A_d is not None
+                assert (
+                    self.packed_lora_B_g is not None
+                    and self.packed_lora_B_u is not None
+                    and self.packed_lora_B_d is not None
+                )
+                s = self._packed_adapter_scaling
+                x_a = x_sorted.to(self.packed_lora_A_gu.dtype)
+                h_gu = _mm_eff(x_a, self.packed_lora_A_gu)
+                h_g, h_u = h_gu.chunk(2, dim=-1)
+                g_out = g_base + (_mm_eff(h_g.contiguous(), self.packed_lora_B_g) * s).to(dtype)
+                u_out = u_base + (_mm_eff(h_u.contiguous(), self.packed_lora_B_u) * s).to(dtype)
+                act = F.silu(g_out) * u_out
+                if "w4a16" in mode:
+                    if grad_on:
+                        d_base = _GroupedMMFrozenW4A16Weight.apply(act, q_dn, s_dn, eff_offs, gs)
+                    else:
+                        w_tmp = dequantize_3d_w4a16(
+                            _sel(q_dn), _sel(s_dn), group_size=gs, dtype=dtype
+                        )
+                        d_base = F.grouped_mm(act, w_tmp, eff_offs)
+                        del w_tmp
+                else:
+                    if grad_on:
+                        d_base = _GroupedMMFrozenFP8Weight.apply(act, fp8_dn, s_dn, eff_offs)
+                    else:
+                        w_tmp = dequantize_3d_fp8(_sel(fp8_dn), _sel(s_dn), dtype=dtype)
+                        d_base = F.grouped_mm(act, w_tmp, eff_offs)
+                        del w_tmp
+                act_a = act.to(self.packed_lora_A_d.dtype)
+                d_delta = _mm_eff(_mm_eff(act_a, self.packed_lora_A_d), self.packed_lora_B_d) * s
+                return d_base + d_delta.to(dtype)
+
+            act = F.silu(g_base) * u_base
+            if "w4a16" in mode:
+                if grad_on:
+                    return _GroupedMMFrozenW4A16Weight.apply(act, q_dn, s_dn, eff_offs, gs)
+                w_tmp = dequantize_3d_w4a16(_sel(q_dn), _sel(s_dn), group_size=gs, dtype=dtype)
+                out = F.grouped_mm(act, w_tmp, eff_offs)
+                del w_tmp
+                return out
+            if grad_on:
+                return _GroupedMMFrozenFP8Weight.apply(act, fp8_dn, s_dn, eff_offs)
+            w_tmp = dequantize_3d_fp8(_sel(fp8_dn), _sel(s_dn), dtype=dtype)
+            out = F.grouped_mm(act, w_tmp, eff_offs)
+            del w_tmp
+            return out
+
+        if mode in ("plain_frozen", "plain_trainable"):
+            if (
+                mode == "plain_frozen"
+                and self._packed_w_gate_up is not None
+                and self._packed_w_down is not None
+            ):
+                w_gu = self._packed_w_gate_up.to(device=x_sorted.device, dtype=dtype)
+                w_dn = self._packed_w_down.to(device=x_sorted.device, dtype=dtype)
+            else:
+                w_gu = (
+                    tp.stack(
+                        [
+                            tp.cat((e.gate_proj.weight, e.up_proj.weight), dim=0)
+                            for e in self.experts
+                        ]
+                    )
+                    .transpose(1, 2)
+                    .to(dtype)
+                    .contiguous()
+                )
+                w_dn = (
+                    tp.stack([e.down_proj.weight for e in self.experts])
+                    .transpose(1, 2)
+                    .to(dtype)
+                    .contiguous()
+                )
+            if not grad_on:
+                gu = F.grouped_mm(x_sorted, w_gu, local_offs)
+                g_part, u_part = gu.chunk(2, dim=-1)
+                act = F.silu(g_part) * u_part
+                return F.grouped_mm(act, w_dn, local_offs)
+            mm_fn = _GroupedMMFrozenWeight.apply if mode == "plain_frozen" else _GroupedMM.apply
+            gu = mm_fn(x_sorted, w_gu, local_offs)
+            g_part, u_part = gu.chunk(2, dim=-1)
+            act = F.silu(g_part) * u_part
+            return mm_fn(act, w_dn, local_offs)
+
+        if mode in ("lora_packed_3d", "dora_packed_3d"):
+            assert self._packed_w_gate_up is not None and self._packed_w_down is not None
+            assert self.packed_lora_A_gu is not None and self.packed_lora_A_d is not None
+            assert (
+                self.packed_lora_B_g is not None
+                and self.packed_lora_B_u is not None
+                and self.packed_lora_B_d is not None
+            )
+            w_gu = self._packed_w_gate_up.to(device=x_sorted.device, dtype=dtype)
+            w_dn = self._packed_w_down.to(device=x_sorted.device, dtype=dtype)
+            s = self._packed_adapter_scaling
+            r = self._packed_adapter_rank
+
+            if (not grad_on) and mode == "lora_packed_3d":
+                # Lossless BF16 direct F.grouped_mm skips empty experts with zero host-sync
+                # and zero index_select copy.
+                gu_base = F.grouped_mm(x_sorted, w_gu, local_offs)
+                g_base, u_base = gu_base.chunk(2, dim=-1)
+                x_a = x_sorted.to(self.packed_lora_A_gu.dtype)
+                h_gu = F.grouped_mm(x_a, self.packed_lora_A_gu, local_offs)
+                h_g, h_u = h_gu.chunk(2, dim=-1)
+                g_out = g_base + (
+                    F.grouped_mm(h_g.contiguous(), self.packed_lora_B_g, local_offs) * s
+                ).to(dtype)
+                u_out = u_base + (
+                    F.grouped_mm(h_u.contiguous(), self.packed_lora_B_u, local_offs) * s
+                ).to(dtype)
+                act = F.silu(g_out) * u_out
+                d_base = F.grouped_mm(act, w_dn, local_offs)
+                act_a = act.to(self.packed_lora_A_d.dtype)
+                d_delta = (
+                    F.grouped_mm(
+                        F.grouped_mm(act_a, self.packed_lora_A_d, local_offs),
+                        self.packed_lora_B_d,
+                        local_offs,
+                    )
+                    * s
+                )
+                return d_base + d_delta.to(dtype)
+
+            gu_base = (
+                _GroupedMMFrozenWeight.apply(x_sorted, w_gu, local_offs)
+                if grad_on
+                else F.grouped_mm(x_sorted, w_gu, local_offs)
+            )
+            g_base, u_base = gu_base.chunk(2, dim=-1)
+
+            x_a = x_sorted.to(self.packed_lora_A_gu.dtype)
+            h_gu = _mm_train(x_a, self.packed_lora_A_gu)
+            h_g, h_u = h_gu.chunk(2, dim=-1)
+            g_delta = _mm_train(h_g.contiguous(), self.packed_lora_B_g) * s
+            u_delta = _mm_train(h_u.contiguous(), self.packed_lora_B_u) * s
+
+            g_out = g_base + g_delta.to(dtype)
+            u_out = u_base + u_delta.to(dtype)
+            if mode == "dora_packed_3d":
+                assert (
+                    self.packed_dora_mag_g is not None
+                    and self.packed_dora_mag_u is not None
+                    and self.packed_dora_mag_d is not None
+                )
+                assert (
+                    self._packed_base_norm_sq_g is not None
+                    and self._packed_base_norm_sq_u is not None
+                    and self._packed_base_norm_sq_d is not None
+                )
+                inter = int(g_base.shape[-1])
+                scale_g = self._packed_dora_scale(
+                    self.packed_lora_A_gu[:, :, :r],
+                    self.packed_lora_B_g,
+                    self.packed_dora_mag_g,
+                    self._packed_base_norm_sq_g,
+                    w_gu[:, :, :inter],
+                    s,
+                ).to(dtype)
+                scale_u = self._packed_dora_scale(
+                    self.packed_lora_A_gu[:, :, r:],
+                    self.packed_lora_B_u,
+                    self.packed_dora_mag_u,
+                    self._packed_base_norm_sq_u,
+                    w_gu[:, :, inter:],
+                    s,
+                ).to(dtype)
+                if use_triton_scale and grad_on:
+                    g_out = _GroupedRowScale.apply(g_out, scale_g, local_offs)
+                    u_out = _GroupedRowScale.apply(u_out, scale_u, local_offs)
+                else:
+                    g_out = g_out * scale_g.index_select(0, local_sorted_e)
+                    u_out = u_out * scale_u.index_select(0, local_sorted_e)
+
+            act = F.silu(g_out) * u_out
+            d_base = (
+                _GroupedMMFrozenWeight.apply(act, w_dn, local_offs)
+                if grad_on
+                else F.grouped_mm(act, w_dn, local_offs)
+            )
+            act_a = act.to(self.packed_lora_A_d.dtype)
+            d_delta = (
+                _mm_train(
+                    _mm_train(act_a, self.packed_lora_A_d),
+                    self.packed_lora_B_d,
+                )
+                * s
+            )
+            y_sorted = d_base + d_delta.to(dtype)
+            if mode == "dora_packed_3d":
+                assert (
+                    self.packed_dora_mag_d is not None and self._packed_base_norm_sq_d is not None
+                )
+                scale_d = self._packed_dora_scale(
+                    self.packed_lora_A_d,
+                    self.packed_lora_B_d,
+                    self.packed_dora_mag_d,
+                    self._packed_base_norm_sq_d,
+                    w_dn,
+                    s,
+                ).to(dtype)
+                if use_triton_scale and grad_on:
+                    y_sorted = _GroupedRowScale.apply(y_sorted, scale_d, local_offs)
+                else:
+                    y_sorted = y_sorted * scale_d.index_select(0, local_sorted_e)
+            return y_sorted
+
+        # mode in ("lora_grouped", "dora_grouped"): frozen 3D base + stacked LoRA A/B fallback
+        if self._packed_w_gate_up is not None and self._packed_w_down is not None:
+            w_gu = self._packed_w_gate_up.to(device=x_sorted.device, dtype=dtype)
+            w_dn = self._packed_w_down.to(device=x_sorted.device, dtype=dtype)
+        else:
+            w_gu = (
+                tp.stack(
+                    [
+                        tp.cat(
+                            (e.gate_proj.base.weight.detach(), e.up_proj.base.weight.detach()),
+                            dim=0,
+                        )
+                        for e in self.experts
+                    ]
+                )
+                .transpose(1, 2)
+                .to(dtype)
+                .contiguous()
+            )
+            w_dn = (
+                tp.stack([e.down_proj.base.weight.detach() for e in self.experts])
+                .transpose(1, 2)
+                .to(dtype)
+                .contiguous()
+            )
+
+        gu_base = _GroupedMMFrozenWeight.apply(x_sorted, w_gu, local_offs)
+        g_base, u_base = gu_base.chunk(2, dim=-1)
+
+        g_projs = [e.gate_proj for e in self.experts]
+        u_projs = [e.up_proj for e in self.experts]
+        d_projs = [e.down_proj for e in self.experts]
+        s_g = float(g_projs[0].scaling)
+        s_u = float(u_projs[0].scaling)
+        s_d = float(d_projs[0].scaling)
+
+        x_a = x_sorted.to(g_projs[0].lora_A.dtype)
+        a_g = tp.stack([p.lora_A for p in g_projs]).transpose(1, 2).contiguous()  # [E, H, r]
+        b_g = tp.stack([p.lora_B for p in g_projs]).transpose(1, 2).contiguous()  # [E, r, I]
+        g_delta = _GroupedMM.apply(_GroupedMM.apply(x_a, a_g, local_offs), b_g, local_offs) * s_g
+
+        a_u = tp.stack([p.lora_A for p in u_projs]).transpose(1, 2).contiguous()
+        b_u = tp.stack([p.lora_B for p in u_projs]).transpose(1, 2).contiguous()
+        u_delta = _GroupedMM.apply(_GroupedMM.apply(x_a, a_u, local_offs), b_u, local_offs) * s_u
+
+        g_out = g_base + g_delta.to(dtype)
+        u_out = u_base + u_delta.to(dtype)
+        if mode == "dora_grouped":
+            inter = int(g_base.shape[-1])
+            scale_g = self._batched_dora_scale(g_projs, w_gu[:, :, :inter]).to(dtype)
+            scale_u = self._batched_dora_scale(u_projs, w_gu[:, :, inter:]).to(dtype)
+            g_out = g_out * scale_g.index_select(0, local_sorted_e)
+            u_out = u_out * scale_u.index_select(0, local_sorted_e)
+
+        act = F.silu(g_out) * u_out
+        d_base = _GroupedMMFrozenWeight.apply(act, w_dn, local_offs)
+        act_a = act.to(d_projs[0].lora_A.dtype)
+        a_d = tp.stack([p.lora_A for p in d_projs]).transpose(1, 2).contiguous()  # [E, I, r]
+        b_d = tp.stack([p.lora_B for p in d_projs]).transpose(1, 2).contiguous()  # [E, r, H]
+        d_delta = _GroupedMM.apply(_GroupedMM.apply(act_a, a_d, local_offs), b_d, local_offs) * s_d
+        y_sorted = d_base + d_delta.to(dtype)
+        if mode == "dora_grouped":
+            scale_d = self._batched_dora_scale(d_projs, w_dn).to(dtype)
+            y_sorted = y_sorted * scale_d.index_select(0, local_sorted_e)
+        return y_sorted
 
     def forward(self, hidden: tp.Tensor) -> tp.Tensor:
         batch, seq_len, width = hidden.shape
         flat = hidden.reshape(-1, width)
+        tokens = int(flat.shape[0])
         if self.group is not None and self.world > 1:
             from megatrain.moe import _AllReduceSum, _ExpertGateLinear, _SumGradAcrossGroup
 
@@ -589,18 +1688,76 @@ class GenericTrainingMoE(nn.Module):
             topk_weights = topk_weights / (topk_weights.sum(dim=-1, keepdim=True) + 1e-20)
         topk_weights = topk_weights.to(hidden.dtype)
 
-        out = tp.zeros_like(flat)
-        for local_idx in range(self.local_experts):
-            global_expert = self.expert_start + local_idx
-            matched = topk_ids == global_expert
-            token_index = matched.any(dim=-1).nonzero().reshape(-1)
-            if token_index.numel() == 0:
-                continue
-            gate_weight = (topk_weights * matched.to(topk_weights.dtype)).sum(dim=-1, keepdim=True)[
-                token_index
-            ]
-            expert_out = self.experts[local_idx](flat[token_index]) * gate_weight
-            out = out.index_add(0, token_index, expert_out)
+        # Single-sort token permutation on GPU: eliminates 160x per-layer nonzero() syncs.
+        flat_e = topk_ids.reshape(-1)
+        flat_w = topk_weights.reshape(-1)
+        order = tp.argsort(flat_e)
+        sorted_e = flat_e.index_select(0, order)
+        tok_ids = (tp.arange(tokens * self.top_k, device=flat.device) // self.top_k).index_select(
+            0, order
+        )
+        sorted_w = flat_w.index_select(0, order)
+        counts = tp.bincount(sorted_e, minlength=self.num_experts)
+        offs = counts.cumsum(0)
+
+        if self.world == 1:
+            local_tok = tok_ids
+            local_w = sorted_w
+            local_sorted_e = sorted_e
+            local_offs = offs.to(tp.int32)
+            local_counts = counts
+            has_local = tokens > 0
+        else:
+            s0 = int(offs[self.expert_start - 1].item()) if self.expert_start > 0 else 0
+            e0 = int(offs[self.expert_start + self.local_experts - 1].item())
+            has_local = e0 > s0
+            if has_local:
+                local_tok = tok_ids[s0:e0]
+                local_w = sorted_w[s0:e0]
+                local_sorted_e = sorted_e[s0:e0] - self.expert_start
+                local_offs = (
+                    offs[self.expert_start : self.expert_start + self.local_experts] - s0
+                ).to(tp.int32)
+                local_counts = counts[self.expert_start : self.expert_start + self.local_experts]
+            else:
+                local_tok = tok_ids[:0]
+                local_w = sorted_w[:0]
+                local_sorted_e = sorted_e[:0]
+                local_offs = offs[: self.local_experts].to(tp.int32)
+                local_counts = counts[: self.local_experts]
+
+        if not has_local:
+            out = tp.zeros_like(flat)
+        else:
+            x_sorted = flat.index_select(0, local_tok)
+            cuda_mode = None
+            if flat.device.type == "cuda":
+                from megatrain.moe import _get_triton_grouped_grad_w
+
+                cand = self._classify_grouped_cuda_mode()
+                if cand in ("plain_frozen", "plain_frozen_w4a16", "plain_frozen_fp8") or (
+                    cand is not None and _get_triton_grouped_grad_w() is not None
+                ):
+                    cuda_mode = cand
+
+            if cuda_mode is not None:
+                y_sorted = self._forward_grouped_cuda(
+                    cuda_mode, x_sorted, local_sorted_e, local_offs, local_counts=local_counts
+                )
+            else:
+                # Single host histogram transfer (1 sync instead of E syncs) + contiguous slices.
+                counts_host = [int(c) for c in local_counts.tolist()]
+                pieces: list[tp.Tensor] = []
+                cursor = 0
+                for local_idx, cnt in enumerate(counts_host):
+                    if cnt <= 0:
+                        continue
+                    pieces.append(self.experts[local_idx](x_sorted[cursor : cursor + cnt]))
+                    cursor += cnt
+                y_sorted = tp.cat(pieces, dim=0) if pieces else x_sorted[:0]
+
+            out = tp.zeros_like(flat).index_add(0, local_tok, y_sorted * local_w.unsqueeze(-1))
+
         if self.group is not None and self.world > 1:
             from megatrain.moe import _AllReduceSum
 
@@ -616,12 +1773,13 @@ class GenericTrainingMoE(nn.Module):
 
 
 class GenericTrainingGatedDeltaNet(nn.Module):
-    """Differentiable Qwen3.5 / Qwen3-Next GatedDeltaNet linear-attention layer."""
+    """Differentiable Qwen3.5 / Qwen3.8 GatedDeltaNet linear-attention layer (chunked)."""
 
     def __init__(
         self,
         config: CausalLMGeometry,
         *,
+        chunk_size: int = 64,
         device: Any,
         dtype: Any,
     ) -> None:
@@ -632,6 +1790,8 @@ class GenericTrainingGatedDeltaNet(nn.Module):
         self.value_head_dim = config.linear_value_head_dim
         self.conv_kernel_dim = config.linear_conv_kernel_dim
         self.eps = config.rms_norm_eps
+        self.output_gate_type = str(getattr(config, "gdn_output_gate_type", "silu")).lower()
+        self.chunk_size = chunk_size
         self.key_width = self.num_key_heads * self.key_head_dim
         self.value_width = self.num_value_heads * self.value_head_dim
         self.conv_width = 2 * self.key_width + self.value_width
@@ -670,66 +1830,287 @@ class GenericTrainingGatedDeltaNet(nn.Module):
         self.out_proj = nn.Linear(
             self.value_width, config.hidden_size, bias=False, device=device, dtype=dtype
         )
+        self._unpadded_fast_path: bool = False
+
+    def _recurrent_step(
+        self,
+        qt: tp.Tensor,
+        kt: tp.Tensor,
+        vt: tp.Tensor,
+        log_decay_t: tp.Tensor,
+        beta_t: tp.Tensor,
+        state: tp.Tensor,
+    ) -> tuple[tp.Tensor, tp.Tensor]:
+        """Exact O(1) single-token recurrent GDN step (all inputs/output FP32, q/k L2-normed)."""
+        decay = tp.exp(log_decay_t)
+        state = state * decay[:, :, None, None]
+        mem = tp.matmul(kt.unsqueeze(-2), state).squeeze(-2)
+        delta = (vt - mem) * beta_t.unsqueeze(-1)
+        state = state + kt.unsqueeze(-1) * delta.unsqueeze(-2)
+        out_t = tp.matmul((qt * self.scale).unsqueeze(-2), state).squeeze(-2)
+        return out_t, state
+
+    def _recurrent_core(
+        self,
+        q: tp.Tensor,
+        k: tp.Tensor,
+        v: tp.Tensor,
+        log_decay: tp.Tensor,
+        beta: tp.Tensor,
+        *,
+        initial_state: tp.Tensor | None = None,
+        return_final_state: bool = False,
+    ) -> tp.Tensor | tuple[tp.Tensor, tp.Tensor]:
+        """Exact token-by-token reference recurrence (FP32, q/k L2-normed)."""
+        batch, seq_len = int(q.shape[0]), int(q.shape[1])
+        state = (
+            initial_state.to(dtype=tp.float32, device=q.device)
+            if initial_state is not None
+            else tp.zeros(
+                (batch, self.num_value_heads, self.key_head_dim, self.value_head_dim),
+                dtype=tp.float32,
+                device=q.device,
+            )
+        )
+        outputs: list[tp.Tensor] = []
+        for t in range(seq_len):
+            out_t, state = self._recurrent_step(
+                q[:, t],
+                k[:, t],
+                v[:, t],
+                log_decay[:, t],
+                beta[:, t],
+                state,
+            )
+            outputs.append(out_t)
+        out = (
+            tp.stack(outputs, dim=1)
+            if outputs
+            else tp.empty(
+                (batch, 0, self.num_value_heads, self.value_head_dim),
+                dtype=tp.float32,
+                device=q.device,
+            )
+        )
+        if return_final_state:
+            return out, state
+        return out
+
+    def _chunked_core(
+        self,
+        q: tp.Tensor,
+        k: tp.Tensor,
+        v: tp.Tensor,
+        log_decay: tp.Tensor,
+        beta: tp.Tensor,
+        *,
+        initial_state: tp.Tensor | None = None,
+        return_final_state: bool = False,
+    ) -> tp.Tensor | tuple[tp.Tensor, tp.Tensor]:
+        res = chunk_gated_delta_rule(
+            q.transpose(1, 2),
+            k.transpose(1, 2),
+            v.transpose(1, 2),
+            log_decay.transpose(1, 2),
+            beta.transpose(1, 2),
+            scale=self.scale,
+            chunk_size=self.chunk_size,
+            initial_state=initial_state,
+            return_final_state=return_final_state,
+        )
+        if return_final_state:
+            core, final_state = res
+            return core.transpose(1, 2), final_state
+        return res.transpose(1, 2)
 
     def forward(
         self,
         hidden: tp.Tensor,
         rotary: RotaryCache,
         position_ids: tp.Tensor,
-        attention_mask: tp.Tensor,
-    ) -> tp.Tensor:
-        del rotary, position_ids, attention_mask
+        attention_mask: tp.Tensor | None,
+        *,
+        use_chunked: bool = True,
+        past_key_value: tuple[tp.Tensor, tp.Tensor] | None = None,
+        use_cache: bool = False,
+    ) -> tp.Tensor | tuple[tp.Tensor, tuple[tp.Tensor, tp.Tensor]]:
+        del rotary, position_ids
         batch, seq_len, _ = hidden.shape
         mixed_qkv = self.in_proj_qkv(hidden)
         z = self.in_proj_z(hidden)
         b = self.in_proj_b(hidden)
         a = self.in_proj_a(hidden)
 
-        # Causal depthwise Conv1d with left zero-padding (kernel_size - 1) + SiLU.
-        inp = mixed_qkv.transpose(1, 2)
-        if self.conv_kernel_dim > 1:
-            pad = tp.zeros(
-                (batch, self.conv_width, self.conv_kernel_dim - 1),
-                dtype=inp.dtype,
-                device=inp.device,
+        # Unpack optional cached rolling conv state & recurrent GDN matrix S.
+        prior_conv: tp.Tensor | None = None
+        prior_state: tp.Tensor | None = None
+        if past_key_value is not None:
+            raw_conv, prior_state = past_key_value
+            if raw_conv is not None:
+                prior_conv = raw_conv.squeeze(1) if raw_conv.ndim == 4 else raw_conv
+
+        # Build active token mask for left-padded / masked sequences so padding
+        # tokens NEVER corrupt the causal conv1d window or recurrent state S.
+        cur_mask: tp.Tensor | None = None
+        active_bool: tp.Tensor | None = None
+        active_f32: tp.Tensor | None = None
+        if attention_mask is not None and not getattr(self, "_unpadded_fast_path", False):
+            cur_mask = (
+                attention_mask[:, -seq_len:]
+                if int(attention_mask.shape[1]) >= seq_len
+                else attention_mask
             )
-            inp = tp.cat((pad, inp), dim=-1)
-        conv_out = F.silu(self.conv1d(inp).transpose(1, 2))
+            active_bool = cur_mask.to(tp.bool)
+            active_f32 = active_bool.to(tp.float32)
+            mixed_qkv = mixed_qkv * active_bool.to(mixed_qkv.dtype).unsqueeze(-1)
+
+        # Causal depthwise Conv1d + SiLU (O(1) single-step update when seq_len == 1 with cache).
+        k_m1 = self.conv_kernel_dim - 1
+        next_conv: tp.Tensor | None = None
+        if seq_len == 1 and prior_conv is not None:
+            if k_m1 > 0:
+                combined = tp.cat((prior_conv, mixed_qkv.transpose(1, 2)), dim=-1)
+                w_conv = self.conv1d.weight.squeeze(1)
+                conv_out = (
+                    F.silu((combined.float() * w_conv.float().unsqueeze(0)).sum(dim=-1))
+                    .to(hidden.dtype)
+                    .unsqueeze(1)
+                )
+                if use_cache:
+                    shifted = combined[:, :, 1:]
+                    if active_bool is not None:
+                        next_conv = tp.where(active_bool.reshape(batch, 1, 1), shifted, prior_conv)
+                    else:
+                        next_conv = shifted
+            else:
+                conv_out = F.silu(mixed_qkv * self.conv1d.weight.reshape(1, 1, -1))
+                if use_cache:
+                    next_conv = prior_conv
+        else:
+            inp = mixed_qkv.transpose(1, 2)
+            if k_m1 > 0:
+                prefix = (
+                    prior_conv
+                    if prior_conv is not None
+                    else tp.zeros(
+                        (batch, self.conv_width, k_m1),
+                        dtype=inp.dtype,
+                        device=inp.device,
+                    )
+                )
+                combined = tp.cat((prefix, inp), dim=-1)
+                conv_out = F.silu(self.conv1d(combined).transpose(1, 2))
+                if use_cache:
+                    tail = combined[:, :, -k_m1:]
+                    if active_bool is not None and seq_len == 1:
+                        next_conv = tp.where(active_bool.reshape(batch, 1, 1), tail, prefix)
+                    else:
+                        next_conv = tail
+            else:
+                conv_out = F.silu(self.conv1d(inp).transpose(1, 2))
+                if use_cache:
+                    next_conv = tp.empty(
+                        (batch, self.conv_width, 0), dtype=inp.dtype, device=inp.device
+                    )
 
         q, k, v = conv_out.split((self.key_width, self.key_width, self.value_width), dim=-1)
-        q = q.reshape(batch, seq_len, self.num_key_heads, self.key_head_dim)
-        k = k.reshape(batch, seq_len, self.num_key_heads, self.key_head_dim)
-        v = v.reshape(batch, seq_len, self.num_value_heads, self.value_head_dim)
+        q = q.reshape(batch, seq_len, self.num_key_heads, self.key_head_dim).float()
+        k = k.reshape(batch, seq_len, self.num_key_heads, self.key_head_dim).float()
+        v = v.reshape(batch, seq_len, self.num_value_heads, self.value_head_dim).float()
+        # L2-normalize q/k on key heads BEFORE repeat_interleave (3x less work on Qwen3.8-27B).
+        q = q * tp.rsqrt(q.square().sum(dim=-1, keepdim=True) + 1e-6)
+        k = k * tp.rsqrt(k.square().sum(dim=-1, keepdim=True) + 1e-6)
+        if active_f32 is not None:
+            m4 = active_f32.unsqueeze(-1).unsqueeze(-1)
+            k = k * m4
+            v = v * m4
         if self.key_repeat > 1:
             q = q.repeat_interleave(self.key_repeat, dim=2)
             k = k.repeat_interleave(self.key_repeat, dim=2)
 
-        state = tp.zeros(
-            (batch, self.num_value_heads, self.key_head_dim, self.value_head_dim),
-            dtype=tp.float32,
-            device=hidden.device,
+        log_decay = -tp.exp(self.A_log.float()).reshape(1, 1, -1) * F.softplus(
+            a.float() + self.dt_bias.float().reshape(1, 1, -1)
         )
-        outputs: list[tp.Tensor] = []
-        for t in range(seq_len):
-            qt = q[:, t].float()
-            qt = qt * tp.rsqrt(qt.square().sum(dim=-1, keepdim=True) + 1e-6)
-            kt = k[:, t].float()
-            kt = kt * tp.rsqrt(kt.square().sum(dim=-1, keepdim=True) + 1e-6)
-            vt = v[:, t].float()
-            decay = tp.exp(-tp.exp(self.A_log) * F.softplus(a[:, t].float() + self.dt_bias))
-            beta = tp.sigmoid(b[:, t].float())
-            state = state * decay[:, :, None, None]
-            mem = tp.einsum("bhkv,bhk->bhv", state, kt)
-            delta = (vt - mem) * beta[:, :, None]
-            state = state + kt.unsqueeze(-1) * delta.unsqueeze(-2)
-            out_t = tp.einsum("bhkv,bhk->bhv", state, qt * self.scale)
-            outputs.append(out_t.to(hidden.dtype))
-        core = tp.stack(outputs, dim=1)
-        nf = core.reshape(-1, self.value_head_dim).float()
-        nf = nf * tp.rsqrt(nf.square().mean(dim=-1, keepdim=True) + self.eps)
-        nf = nf * self.norm.weight.float()
-        gated = (nf * F.silu(z.reshape(-1, self.value_head_dim).float())).to(hidden.dtype)
-        return self.out_proj(gated.reshape(batch, seq_len, self.value_width))
+        beta = tp.sigmoid(b.float())
+        if active_f32 is not None:
+            m3 = active_f32.unsqueeze(-1)
+            log_decay = log_decay * m3
+            beta = beta * m3
+
+        next_state: tp.Tensor | None = None
+        if seq_len == 1:
+            st0 = (
+                prior_state.to(dtype=tp.float32, device=q.device)
+                if prior_state is not None
+                else tp.zeros(
+                    (batch, self.num_value_heads, self.key_head_dim, self.value_head_dim),
+                    dtype=tp.float32,
+                    device=q.device,
+                )
+            )
+            out_0, next_state = self._recurrent_step(
+                q[:, 0], k[:, 0], v[:, 0], log_decay[:, 0], beta[:, 0], st0
+            )
+            core = out_0.unsqueeze(1)
+        elif use_chunked:
+            if use_cache:
+                core, next_state = self._chunked_core(
+                    q,
+                    k,
+                    v,
+                    log_decay,
+                    beta,
+                    initial_state=prior_state,
+                    return_final_state=True,
+                )
+            else:
+                core = self._chunked_core(
+                    q,
+                    k,
+                    v,
+                    log_decay,
+                    beta,
+                    initial_state=prior_state,
+                    return_final_state=False,
+                )
+        else:
+            if use_cache:
+                core, next_state = self._recurrent_core(
+                    q,
+                    k,
+                    v,
+                    log_decay,
+                    beta,
+                    initial_state=prior_state,
+                    return_final_state=True,
+                )
+            else:
+                core = self._recurrent_core(
+                    q,
+                    k,
+                    v,
+                    log_decay,
+                    beta,
+                    initial_state=prior_state,
+                    return_final_state=False,
+                )
+
+        nf = F.rms_norm(
+            core,
+            (self.value_head_dim,),
+            self.norm.weight.float(),
+            self.eps,
+        )
+        zf = z.reshape(batch, seq_len, self.num_value_heads, self.value_head_dim).float()
+        z_act = tp.sigmoid(zf) if self.output_gate_type == "sigmoid" else F.silu(zf)
+        gated = (nf * z_act).to(hidden.dtype)
+        out = self.out_proj(gated.reshape(batch, seq_len, self.value_width))
+        if use_cache:
+            assert next_conv is not None and next_state is not None
+            # Store conv_state as 4D [B, 1, C, K-1] alongside 4D recurrent state [B, H_v, D_k, D_v]
+            # so batch-expansion helpers (e.g. Dr.GRPO shared-prompt rollout) work uniformly.
+            return out, (next_conv.unsqueeze(1), next_state)
+        return out
 
 
 class GenericTrainingDecoderLayer(nn.Module):
@@ -740,6 +2121,7 @@ class GenericTrainingDecoderLayer(nn.Module):
         *,
         device: Any,
         dtype: Any,
+        empty_experts: bool = False,
     ) -> None:
         super().__init__()
         self.post_norm_sandwich = config.post_norm_sandwich
@@ -814,7 +2196,9 @@ class GenericTrainingDecoderLayer(nn.Module):
             else "none"
         )
         if self.is_moe:
-            self.mlp: nn.Module = GenericTrainingMoE(config, device=device, dtype=dtype)
+            self.mlp: nn.Module = GenericTrainingMoE(
+                config, device=device, dtype=dtype, empty_experts=empty_experts
+            )
         elif not config.mlp_gated:
             self.mlp = GenericTrainingPlainMLP(
                 config.hidden_size,
@@ -842,18 +2226,43 @@ class GenericTrainingDecoderLayer(nn.Module):
         rotary: RotaryCache,
         position_ids: tp.Tensor,
         attention_mask: tp.Tensor,
-    ) -> tp.Tensor:
+        *,
+        past_key_value: tuple[tp.Tensor, tp.Tensor] | None = None,
+        use_cache: bool = False,
+    ) -> tp.Tensor | tuple[tp.Tensor, tuple[tp.Tensor, tp.Tensor] | None]:
         residual = hidden
         normed = self.input_layernorm(hidden)
+        present_kv: tuple[tp.Tensor, tp.Tensor] | None = None
         if self.is_gdn:
             assert self.linear_attn is not None
-            attn_out = self.linear_attn(normed, rotary, position_ids, attention_mask)
+            if use_cache:
+                attn_out, present_kv = self.linear_attn(
+                    normed,
+                    rotary,
+                    position_ids,
+                    attention_mask,
+                    past_key_value=past_key_value,
+                    use_cache=True,
+                )
+            else:
+                attn_out = self.linear_attn(normed, rotary, position_ids, attention_mask)
         else:
             assert self.self_attn is not None
-            attn_out = self.self_attn(normed, rotary, position_ids, attention_mask)
+            if use_cache and isinstance(self.self_attn, GenericTrainingAttention):
+                attn_out, present_kv = self.self_attn(
+                    normed,
+                    rotary,
+                    position_ids,
+                    attention_mask,
+                    past_key_value=past_key_value,
+                    use_cache=True,
+                )
+            else:
+                attn_out = self.self_attn(normed, rotary, position_ids, attention_mask)
         if self.parallel_attn_mlp:
             mlp_out = self.mlp(normed)
-            return residual + (attn_out + mlp_out) * self.residual_multiplier
+            out = residual + (attn_out + mlp_out) * self.residual_multiplier
+            return (out, present_kv) if use_cache else out
         assert self.post_attention_layernorm is not None
         if self.post_norm_sandwich:
             attn_out = self.post_attention_layernorm(attn_out)
@@ -864,12 +2273,14 @@ class GenericTrainingDecoderLayer(nn.Module):
             hidden = self.pre_feedforward_layernorm(hidden)
             hidden = self.mlp(hidden)
             hidden = self.post_feedforward_layernorm(hidden)
-            return residual + hidden * self.residual_multiplier
+            out = residual + hidden * self.residual_multiplier
+            return (out, present_kv) if use_cache else out
         hidden = residual + attn_out * self.residual_multiplier
         residual = hidden
         hidden = self.post_attention_layernorm(hidden)
         hidden = self.mlp(hidden)
-        return residual + hidden * self.residual_multiplier
+        out = residual + hidden * self.residual_multiplier
+        return (out, present_kv) if use_cache else out
 
 
 class GenericCausalLMForTraining(nn.Module):
@@ -879,51 +2290,263 @@ class GenericCausalLMForTraining(nn.Module):
         self,
         config: CausalLMGeometry,
         *,
+        num_mtp_heads: int = 0,
+        mtp_intermediate_size: int | None = None,
+        return_mtp: bool = False,
+        return_hidden: bool = False,
         device: Any = "cuda",
         dtype: Any = tp.bfloat16,
+        empty_experts: bool = False,
+        stage_placement: StagePlacement | None = None,
+        gdn_chunk_size: int = 64,
     ) -> None:
         super().__init__()
         self.config = config
-        self.device = tp.device(device)
         self.dtype = dtype
+        self.return_mtp = bool(return_mtp)
+        self.return_hidden = bool(return_hidden)
         self.cp_group: Any = None
         self.gradient_checkpointing: bool = False
+        self.gradient_checkpointing_stride: int = 1
         self._source_root: Path | None = None
         self._source_config_path: Path | None = None
         self._source_manifest_path: Path | None = None
+        self._tied_lm_head_mirror: bool = False
+        self.stage_placement: StagePlacement | None = stage_placement
+
+        n_layers = int(config.num_hidden_layers)
+        if stage_placement is not None:
+            if stage_placement.boundaries[-1] >= n_layers:
+                raise ValueError(
+                    f"stage boundary {stage_placement.boundaries[-1]} must be "
+                    f"< num_hidden_layers={n_layers}"
+                )
+            in_dev = stage_placement.input_device
+            out_dev = stage_placement.output_device
+            # Expose output device (where norm + lm_head + loss live) as self.device.
+            self.device = out_dev
+            layer_devs = [stage_placement.device_for_layer(idx) for idx in range(n_layers)]
+        else:
+            single = tp.device(device)
+            in_dev = single
+            out_dev = single
+            self.device = single
+            layer_devs = [single] * n_layers
+
         self.embed_tokens = nn.Embedding(
-            config.vocab_size, config.hidden_size, device=device, dtype=dtype
+            config.vocab_size, config.hidden_size, device=in_dev, dtype=dtype
         )
-        self.rotary = RotaryCache(config, device=device)
+        self._rotary_by_device: dict[str, RotaryCache] = {}
+        for dev in dict.fromkeys((in_dev, *layer_devs, out_dev)):
+            self._rotary_by_device[str(dev)] = RotaryCache(config, device=dev)
+        self.rotary = self._rotary_by_device[str(in_dev)]
         self.layers = nn.ModuleList(
             [
-                GenericTrainingDecoderLayer(config, idx, device=device, dtype=dtype)
-                for idx in range(config.num_hidden_layers)
+                GenericTrainingDecoderLayer(
+                    config,
+                    idx,
+                    device=layer_devs[idx],
+                    dtype=dtype,
+                    empty_experts=empty_experts,
+                )
+                for idx in range(n_layers)
             ]
         )
+        if gdn_chunk_size != 64:
+            for layer in self.layers:
+                if getattr(layer, "linear_attn", None) is not None:
+                    layer.linear_attn.chunk_size = int(gdn_chunk_size)
+
         self.norm = _make_norm(
             config.hidden_size,
             config.rms_norm_eps,
             norm_type=config.norm_type,
             norm_bias=config.norm_bias,
             offset=config.offset_rms_norm,
-            device=device,
+            device=out_dev,
             dtype=dtype,
         )
         if config.tie_word_embeddings:
-            self.lm_head: nn.Linear | None = None
+            if stage_placement is not None and out_dev != in_dev:
+                # Mirror frozen embed_tokens onto output stage so readout & fused CE stay local.
+                self._tied_lm_head_mirror = True
+                self.lm_head: nn.Linear | None = nn.Linear(
+                    config.hidden_size,
+                    config.vocab_size,
+                    bias=False,
+                    device=out_dev,
+                    dtype=dtype,
+                )
+                self.lm_head.weight.requires_grad_(False)
+                with tp.no_grad():
+                    self.lm_head.weight.copy_(
+                        self.embed_tokens.weight.detach().to(device=out_dev, dtype=dtype)
+                    )
+            else:
+                self.lm_head = None
         else:
             self.lm_head = nn.Linear(
                 config.hidden_size,
                 config.vocab_size,
                 bias=False,
-                device=device,
+                device=out_dev,
                 dtype=dtype,
             )
+        if num_mtp_heads > 0:
+            inter = mtp_intermediate_size or (
+                config.intermediate_size
+                or config.shared_expert_intermediate_size
+                or config.moe_intermediate_size
+                or 4 * config.hidden_size
+            )
+            self.mtp: MultiTokenPredictionHead | None = MultiTokenPredictionHead(
+                hidden_size=config.hidden_size,
+                intermediate_size=inter,
+                num_attention_heads=config.num_attention_heads,
+                num_key_value_heads=config.num_key_value_heads,
+                head_dim=config.head_dim,
+                num_mtp_heads=num_mtp_heads,
+                rms_norm_eps=config.rms_norm_eps,
+                rope_theta=config.rope_theta,
+                partial_rotary_factor=config.partial_rotary_factor,
+                qk_norm=config.qk_norm,
+                qkv_bias=config.qkv_bias,
+                o_proj_bias=config.o_proj_bias,
+                offset_rms_norm=config.offset_rms_norm,
+                embedding_multiplier=config.embedding_multiplier,
+                attention_multiplier=config.attention_multiplier,
+                residual_multiplier=config.residual_multiplier,
+                logit_scale=config.logit_scale,
+                device=out_dev,
+                dtype=dtype,
+            )
+        else:
+            self.mtp = None
 
-    def enable_gradient_checkpointing(self, enabled: bool = True) -> None:
-        """Toggle activation recomputation per decoder layer during training."""
+    def place_stages(self, placement: StagePlacement) -> None:
+        """Move an existing model onto an N-stage :class:`~megatrain.StagePlacement`."""
+        n_layers = len(self.layers)
+        if placement.boundaries[-1] >= n_layers:
+            raise ValueError(
+                f"stage boundary {placement.boundaries[-1]} must be < num_layers={n_layers}"
+            )
+        in_dev = placement.input_device
+        out_dev = placement.output_device
+        self.embed_tokens.to(in_dev)
+        for idx, layer in enumerate(self.layers):
+            layer.to(placement.device_for_layer(idx))
+        self.norm.to(out_dev)
+        if self.lm_head is not None:
+            self.lm_head.to(out_dev)
+        elif self.config.tie_word_embeddings and out_dev != in_dev:
+            self._tied_lm_head_mirror = True
+            self.lm_head = nn.Linear(
+                self.config.hidden_size,
+                self.config.vocab_size,
+                bias=False,
+                device=out_dev,
+                dtype=self.dtype,
+            )
+            self.lm_head.weight.requires_grad_(False)
+            with tp.no_grad():
+                self.lm_head.weight.copy_(
+                    self.embed_tokens.weight.detach().to(device=out_dev, dtype=self.dtype)
+                )
+        if self.mtp is not None:
+            self.mtp.to(out_dev)
+
+        self._rotary_by_device = {
+            str(dev): RotaryCache(self.config, device=dev)
+            for dev in dict.fromkeys(placement.devices)
+        }
+        self.rotary = self._rotary_by_device[str(in_dev)]
+        self.stage_placement = placement
+        self.device = out_dev
+
+    @property
+    def output_head_weight(self) -> tp.Tensor:
+        """Vocabulary readout weight (dedicated ``lm_head`` or tied ``embed_tokens``)."""
+        return self.lm_head.weight if self.lm_head is not None else self.embed_tokens.weight
+
+    def attach_mtp_from_checkpoint(
+        self,
+        source: str | Path,
+        *,
+        num_mtp_heads: int = 1,
+        mtp_model_path: str | Path | None = None,
+    ) -> dict[str, int]:
+        """Discover and attach a ``MultiTokenPredictionHead`` from ``mtp.safetensors`` or shards."""
+        self.mtp, report = MultiTokenPredictionHead.from_checkpoint(
+            source,
+            hidden_size=self.config.hidden_size,
+            num_attention_heads=self.config.num_attention_heads,
+            num_key_value_heads=self.config.num_key_value_heads,
+            head_dim=self.config.head_dim,
+            num_main_layers=self.config.num_hidden_layers,
+            num_mtp_heads=num_mtp_heads,
+            rms_norm_eps=self.config.rms_norm_eps,
+            rope_theta=self.config.rope_theta,
+            partial_rotary_factor=self.config.partial_rotary_factor,
+            offset_rms_norm=self.config.offset_rms_norm,
+            embedding_multiplier=self.config.embedding_multiplier,
+            attention_multiplier=self.config.attention_multiplier,
+            residual_multiplier=self.config.residual_multiplier,
+            logit_scale=self.config.logit_scale,
+            weight_prefix=self.config.weight_prefix or "model.",
+            mtp_model_path=mtp_model_path,
+            device=self.device,
+            dtype=self.dtype,
+        )
+        return report
+
+    def load_mtp_weights(
+        self,
+        source: str | Path | dict[str, tp.Tensor],
+        *,
+        mtp_model_path: str | Path | None = None,
+    ) -> dict[str, int]:
+        """Load MTP parameters into ``self.mtp`` (attaching from checkpoint if ``None``)."""
+        if self.mtp is None:
+            if isinstance(source, dict):
+                raise GenericTrainingModelError(
+                    "instantiate GenericCausalLMForTraining with num_mtp_heads >= 1 "
+                    "before loading MTP dict"
+                )
+            return self.attach_mtp_from_checkpoint(source, mtp_model_path=mtp_model_path)
+        return load_mtp_weights(
+            self.mtp,
+            source,
+            num_main_layers=self.config.num_hidden_layers,
+            weight_prefix=self.config.weight_prefix or "model.",
+            mtp_model_path=mtp_model_path,
+        )
+
+    def enable_gradient_checkpointing(self, enabled: bool = True, *, stride: int = 1) -> None:
+        """Toggle activation recomputation per decoder layer (stride=2 checkpoints every 2nd)."""
         self.gradient_checkpointing = bool(enabled)
+        self.gradient_checkpointing_stride = max(1, int(stride))
+
+    def pack_moe_experts(
+        self,
+        *,
+        adapter_state: Any | None = None,
+        pack_adapters: bool = True,
+        base_quant: str | None = None,
+        group_size: int = 128,
+    ) -> int:
+        """Pack frozen MoE bases (BF16/FP8/W4A16) and LoRA/DoRA adapters into 3D CUDA tensors."""
+        packed = 0
+        for idx, layer in enumerate(self.layers):
+            mlp = getattr(layer, "mlp", None)
+            if isinstance(mlp, GenericTrainingMoE) and mlp.pack_experts_and_adapters(
+                pack_adapters=pack_adapters,
+                adapter_state=adapter_state,
+                moe_prefix=f"layers.{idx}.mlp",
+                base_quant=base_quant,
+                group_size=group_size,
+            ):
+                packed += 1
+        return packed
 
     def tp_plan(self) -> dict[str, Any]:
         """Return a standard Megatron-style tensor-parallel plan for BaseTrainer."""
@@ -953,11 +2576,17 @@ class GenericCausalLMForTraining(nn.Module):
         *,
         device: Any = "cuda",
         dtype: Any = tp.bfloat16,
+        stage_placement: StagePlacement | None = None,
     ) -> tuple[GenericCausalLMForTraining, dict[str, int]]:
         root = Path(model_path)
         pkg_dir = root if root.is_dir() else root.parent
         config = CausalLMGeometry.from_path(root)
-        model = cls(config, device=device, dtype=dtype)
+        model = cls(
+            config,
+            device=device,
+            dtype=dtype,
+            stage_placement=stage_placement,
+        )
         model._source_root = pkg_dir
         manifest_file = pkg_dir / "manifest.json"
         if manifest_file.is_file():
@@ -967,57 +2596,261 @@ class GenericCausalLMForTraining(nn.Module):
             model._source_config_path = cfg_file
         return model, load_generic_weights(model, pkg_dir)
 
+    def _infer_past_len(
+        self,
+        past_key_values: Sequence[tuple[tp.Tensor, tp.Tensor] | None] | None,
+        attention_mask: tp.Tensor | None,
+        seq_len: int,
+    ) -> int:
+        if past_key_values:
+            # Read past sequence length from the first full-attention KV cache entry;
+            # GDN layers cache fixed-size (conv_state, recurrent_state) rather than KV sequences.
+            for idx, item in enumerate(past_key_values):
+                if (
+                    item is not None
+                    and idx < len(self.layers)
+                    and not getattr(self.layers[idx], "is_gdn", False)
+                ):
+                    return int(item[0].shape[2])
+            if attention_mask is not None and int(attention_mask.shape[1]) >= seq_len:
+                return int(attention_mask.shape[1]) - seq_len
+        return 0
+
     def forward(
         self,
         batch: Any = None,
         attention_mask: tp.Tensor | None = None,
         *,
         inputs_embeds: tp.Tensor | None = None,
-    ) -> tp.Tensor:
+        position_ids: tp.Tensor | None = None,
+        return_mtp: bool | None = None,
+        return_hidden: bool | None = None,
+        past_key_values: Sequence[tuple[tp.Tensor, tp.Tensor] | None] | None = None,
+        use_cache: bool = False,
+    ) -> Any:
+        input_ids: tp.Tensor | None = None
+        is_unpadded = False
+        placement = self.stage_placement
+        in_dev = placement.input_device if placement is not None else self.device
+        out_dev = placement.output_device if placement is not None else self.device
+
         if inputs_embeds is not None:
-            hidden = inputs_embeds
-            bsz, seq_len = int(hidden.shape[0]), int(hidden.shape[1])
+            bsz, seq_len = int(inputs_embeds.shape[0]), int(inputs_embeds.shape[1])
+            is_unpadded = attention_mask is None
+            past_len = self._infer_past_len(past_key_values, attention_mask, seq_len)
+            hidden = (
+                StagePlacement.transfer(inputs_embeds, in_dev)
+                if placement is not None and inputs_embeds.device != in_dev
+                else inputs_embeds
+            )
             mask = (
-                attention_mask
-                if attention_mask is not None
-                else tp.ones((bsz, seq_len), dtype=tp.long, device=hidden.device)
+                StagePlacement.move(attention_mask, in_dev)
+                if (attention_mask is not None and attention_mask.device != in_dev)
+                else (
+                    attention_mask
+                    if attention_mask is not None
+                    else tp.ones((bsz, past_len + seq_len), dtype=tp.long, device=in_dev)
+                )
             )
-            position_ids = tp.broadcast_to(
-                tp.arange(0, seq_len, dtype=tp.long).to(hidden.device).reshape(1, -1),
-                (bsz, seq_len),
-            )
+            if position_ids is None:
+                pos_in = tp.broadcast_to(
+                    tp.arange(past_len, past_len + seq_len, dtype=tp.long)
+                    .to(in_dev)
+                    .reshape(1, -1),
+                    (bsz, seq_len),
+                )
+            else:
+                pos_in = (
+                    StagePlacement.move(position_ids, in_dev)
+                    if position_ids.device != in_dev
+                    else position_ids
+                )
         else:
-            if hasattr(batch, "input_ids"):
+            if (
+                not isinstance(batch, tp.Tensor)
+                and type(batch).__name__ != "Proxy"
+                and hasattr(batch, "input_ids")
+            ):
                 input_ids = batch.input_ids
-                mask = getattr(batch, "attention_mask", attention_mask)
+                raw_mask = getattr(batch, "attention_mask", attention_mask)
+                is_unpadded = (raw_mask is None) or bool(getattr(batch, "all_attended", False))
             else:
                 input_ids = batch
-                mask = attention_mask
-            if mask is None:
-                mask = tp.ones(input_ids.shape, dtype=tp.long, device=input_ids.device)
-            position_ids = tp.broadcast_to(
-                tp.arange(0, input_ids.shape[1], dtype=tp.long).to(input_ids.device).reshape(1, -1),
-                input_ids.shape,
+                raw_mask = attention_mask
+                is_unpadded = raw_mask is None
+            assert input_ids is not None
+            seq_len = int(input_ids.shape[1])
+            past_len = self._infer_past_len(past_key_values, raw_mask, seq_len)
+            ids_in = (
+                StagePlacement.move(input_ids, in_dev)
+                if (placement is not None and input_ids.device != in_dev)
+                else input_ids
             )
-            hidden = self.embed_tokens(input_ids) * self.config.embedding_multiplier
+            if raw_mask is None:
+                mask = tp.ones(
+                    (int(ids_in.shape[0]), past_len + seq_len),
+                    dtype=tp.long,
+                    device=ids_in.device,
+                )
+            else:
+                mask = (
+                    StagePlacement.move(raw_mask, ids_in.device)
+                    if raw_mask.device != ids_in.device
+                    else raw_mask
+                )
+            if position_ids is None:
+                pos_in = tp.broadcast_to(
+                    tp.arange(past_len, past_len + seq_len, dtype=tp.long)
+                    .to(ids_in.device)
+                    .reshape(1, -1),
+                    ids_in.shape,
+                )
+            else:
+                pos_in = (
+                    StagePlacement.move(position_ids, ids_in.device)
+                    if position_ids.device != ids_in.device
+                    else position_ids
+                )
+            with StagePlacement.device_context(in_dev):
+                hidden = self.embed_tokens(ids_in) * self.config.embedding_multiplier
+
+        if placement is not None:
+            unique_devs = dict.fromkeys(placement.devices)
+            mask_by_dev = {
+                str(d): (mask if mask.device == d else StagePlacement.move(mask, d))
+                for d in unique_devs
+            }
+            pos_by_dev = {
+                str(d): (pos_in if pos_in.device == d else StagePlacement.move(pos_in, d))
+                for d in unique_devs
+            }
+        else:
+            mask_by_dev = {}
+            pos_by_dev = {}
+
         num_loops = max(1, self.config.num_loops)
-        use_ckpt = self.gradient_checkpointing and self.training
+        use_ckpt = self.gradient_checkpointing and self.training and not use_cache
         ckpt_fn = None
+        ckpt_reentrant = False
+        ckpt_stride = max(1, int(getattr(self, "gradient_checkpointing_stride", 1)))
         if use_ckpt:
             from tensorplay.utils.checkpoint import checkpoint as ckpt_fn
+
+            # Native BF16 (no active autocast) can use reentrant checkpointing, which immediately
+            # frees per-layer recomputed custom-autograd (_GroupedMM) activations during backward
+            # instead of retaining all layers until backward returns (saves ~14-28 GB on 15B MoE).
+            try:
+                ckpt_reentrant = not tp.is_autocast_enabled("cuda")
+            except Exception:
+                ckpt_reentrant = False
+            if ckpt_reentrant and not hidden.requires_grad:
+                hidden = hidden.detach().requires_grad_(True)
+        next_cache: list[tuple[tp.Tensor, tp.Tensor] | None] = []
         for loop_idx in range(num_loops):
-            for layer in self.layers:
+            for layer_idx, layer in enumerate(self.layers):
+                if placement is not None:
+                    layer_dev = placement.device_for_layer(layer_idx)
+                    if hidden.device != layer_dev:
+                        hidden = StagePlacement.transfer(hidden, layer_dev)
+                    dev_key = str(layer_dev)
+                    cur_rot = self._rotary_by_device[dev_key]
+                    cur_pos = pos_by_dev[dev_key]
+                    cur_mask = mask_by_dev[dev_key]
+                else:
+                    cur_rot = self.rotary
+                    cur_pos = pos_in
+                    cur_mask = mask
                 if getattr(layer, "self_attn", None) is not None:
                     layer.self_attn.cp_group = self.cp_group
-                if use_ckpt and ckpt_fn is not None:
-                    hidden = ckpt_fn(
-                        layer, hidden, self.rotary, position_ids, mask, use_reentrant=False
-                    )
-                else:
-                    hidden = layer(hidden, self.rotary, position_ids, mask)
+                    layer.self_attn._unpadded_fast_path = is_unpadded
+                if getattr(layer, "linear_attn", None) is not None:
+                    layer.linear_attn._unpadded_fast_path = is_unpadded
+                layer_ctx = (
+                    StagePlacement.device_context(layer_dev)
+                    if placement is not None
+                    else StagePlacement.device_context(self.device)
+                )
+                with layer_ctx:
+                    if use_cache:
+                        pkv = past_key_values[layer_idx] if past_key_values else None
+                        hidden, present = layer(
+                            hidden,
+                            cur_rot,
+                            cur_pos,
+                            cur_mask,
+                            past_key_value=pkv,
+                            use_cache=True,
+                        )
+                        if loop_idx == num_loops - 1:
+                            next_cache.append(present)
+                    elif use_ckpt and ckpt_fn is not None and (layer_idx % ckpt_stride == 0):
+                        hidden = ckpt_fn(
+                            layer,
+                            hidden,
+                            cur_rot,
+                            cur_pos,
+                            cur_mask,
+                            use_reentrant=ckpt_reentrant,
+                        )
+                    else:
+                        hidden = layer(hidden, cur_rot, cur_pos, cur_mask)
             if loop_idx + 1 < num_loops and not self.config.skip_loop_final_norm:
-                hidden = self.norm(hidden)
-        hidden = self.norm(hidden)
+                if placement is not None and hidden.device != out_dev:
+                    hidden = StagePlacement.transfer(hidden, out_dev)
+                with StagePlacement.device_context(out_dev):
+                    hidden = self.norm(hidden)
+        if placement is not None and hidden.device != out_dev:
+            hidden = StagePlacement.transfer(hidden, out_dev)
+        with StagePlacement.device_context(out_dev):
+            hidden = self.norm(hidden)
+
+            use_mtp = self.return_mtp if return_mtp is None else bool(return_mtp)
+            use_hidden = self.return_hidden if return_hidden is None else bool(return_hidden)
+            if not use_mtp:
+                out = hidden if use_hidden else self._project_logits(hidden)
+                if use_cache:
+                    return out, next_cache
+                return out
+        if self.mtp is None:
+            raise GenericTrainingModelError(
+                "return_mtp=True requires GenericCausalLMForTraining with an attached MTP head"
+            )
+        if input_ids is None:
+            raise GenericTrainingModelError(
+                "return_mtp=True requires input_ids (not inputs_embeds)"
+            )
+        mtp_ids = (
+            StagePlacement.move(input_ids, out_dev)
+            if (placement is not None and input_ids.device != out_dev)
+            else input_ids
+        )
+        mtp_mask = mask_by_dev[str(out_dev)] if placement is not None else mask
+        mtp_rot = self._rotary_by_device[str(out_dev)] if placement is not None else self.rotary
+        mtp_hidden = self.mtp(
+            mtp_ids,
+            hidden,
+            embed_tokens=self.embed_tokens,
+            attention_mask=mtp_mask,
+            rotary=mtp_rot,
+        )
+        if use_hidden and self.mtp.draft_lm_head is None:
+            return MTPOutput(
+                main=hidden,
+                mtp_hidden=mtp_hidden,
+                mtp_logits=None,
+                is_hidden=True,
+            )
+        head_w = self.output_head_weight
+        mtp_logits = tuple(self.mtp.compute_logits(h_k, head_weight=head_w) for h_k in mtp_hidden)
+        main_out = hidden if use_hidden else self._project_logits(hidden)
+        return MTPOutput(
+            main=main_out,
+            mtp_hidden=mtp_hidden,
+            mtp_logits=mtp_logits,
+            is_hidden=use_hidden,
+        )
+
+    def _project_logits(self, hidden: tp.Tensor) -> tp.Tensor:
         if self.lm_head is not None:
             logits = self.lm_head(hidden)
         else:
@@ -1216,28 +3049,14 @@ def load_generic_weights(
                 f"shape mismatch for {source_name} -> {target}: "
                 f"{tuple(parameter.shape)} vs {tuple(tensor.shape)}"
             )
-        parameter.data = tensor.to(device=model.device, dtype=model.dtype)
+        # Preserve each parameter's assigned device (supports 2-GPU layer-split)
+        # AND native dtype (keeps GDN A_log/dt_bias/norm.weight in FP32).
+        parameter.data = tensor.to(device=parameter.device, dtype=parameter.dtype)
         if target not in seen:
             seen.add(target)
             loaded += 1
 
-    # Load all shards (pairing any FP8 weights with their *_scale_inv tensors).
-    raw_weights: dict[str, tp.Tensor] = {}
-    scale_invs: dict[str, tp.Tensor] = {}
-    for shard in shards:
-        shard_data = tp.load(str(shard), map_location="cpu", mmap=True)
-        for name, value in shard_data.items():
-            if name.endswith((".k_scale", ".v_scale", ".q_scale")):
-                continue
-            if name.endswith("_scale_inv"):
-                scale_invs[name[: -len("_scale_inv")]] = value
-            else:
-                raw_weights[name] = value
-
-    for name, value in raw_weights.items():
-        if "float8" in str(value.dtype).lower():
-            scale = scale_invs.get(name)
-            value = _dequantize_fp8(value, scale) if scale is not None else value.float()
+    def _dispatch_tensor(name: str, value: tp.Tensor) -> None:
         target = _hf_name_to_param(name, mlp_gated=cfg.mlp_gated)
 
         if target.endswith(".self_attn.qkv_proj.weight") or target.endswith(
@@ -1249,7 +3068,7 @@ def load_generic_weights(
             _assign(f"{layer_prefix}.self_attn.q_proj.{field}", q_t, name)
             _assign(f"{layer_prefix}.self_attn.k_proj.{field}", k_t, name)
             _assign(f"{layer_prefix}.self_attn.v_proj.{field}", v_t, name)
-            continue
+            return
 
         if target.endswith(".attention.wqkv.weight"):
             layer_prefix = target.rsplit(".attention.", 1)[0]
@@ -1261,7 +3080,7 @@ def load_generic_weights(
             _assign(f"{layer_prefix}.self_attn.q_proj.weight", q_t, name)
             _assign(f"{layer_prefix}.self_attn.k_proj.weight", k_t, name)
             _assign(f"{layer_prefix}.self_attn.v_proj.weight", v_t, name)
-            continue
+            return
 
         if target.endswith(".gate_up_proj.weight") or target.endswith(".gate_up_proj.bias"):
             field = "weight" if target.endswith(".weight") else "bias"
@@ -1270,7 +3089,7 @@ def load_generic_weights(
             g_t, u_t = value.split((half, half), dim=0)
             _assign(f"{mlp_prefix}.gate_proj.{field}", g_t, name)
             _assign(f"{mlp_prefix}.up_proj.{field}", u_t, name)
-            continue
+            return
 
         if target.endswith(".mlp.experts.gate_up_proj"):
             layer_prefix = target[: -len(".mlp.experts.gate_up_proj")]
@@ -1295,7 +3114,7 @@ def load_generic_weights(
                     u_t,
                     name,
                 )
-            continue
+            return
 
         if target.endswith(".mlp.experts.down_proj"):
             layer_prefix = target[: -len(".mlp.experts.down_proj")]
@@ -1312,7 +3131,7 @@ def load_generic_weights(
                     t3d[e_idx],
                     name,
                 )
-            continue
+            return
 
         if target.endswith(".mlp.experts.gate_up_proj_bias"):
             layer_prefix = target[: -len(".mlp.experts.gate_up_proj_bias")]
@@ -1322,7 +3141,7 @@ def load_generic_weights(
                 )
                 _assign(f"{layer_prefix}.mlp.experts.{e_idx}.gate_proj.bias", gb, name)
                 _assign(f"{layer_prefix}.mlp.experts.{e_idx}.up_proj.bias", ub, name)
-            continue
+            return
 
         if target.endswith(".mlp.experts.down_proj_bias"):
             layer_prefix = target[: -len(".mlp.experts.down_proj_bias")]
@@ -1332,11 +3151,64 @@ def load_generic_weights(
                     value[e_idx],
                     name,
                 )
-            continue
+            return
 
         if target == "lm_head.weight" and model.config.tie_word_embeddings:
-            continue
+            return
         _assign(target, value, name)
+
+    # Stream one shard at a time (keeps peak host RAM < 5 GB even on 55–65 GB 27B/32B models)
+    # while pairing any FP8 weights with their *_scale_inv tensors (even across shards).
+    deferred_fp8: dict[str, tp.Tensor] = {}
+    deferred_scales: dict[str, tp.Tensor] = {}
+    for shard in shards:
+        shard_data = tp.load(str(shard), map_location="cpu", mmap=True)
+        shard_raw: dict[str, tp.Tensor] = {}
+        shard_scales: dict[str, tp.Tensor] = {}
+        for name, value in shard_data.items():
+            if name.endswith((".k_scale", ".v_scale", ".q_scale")):
+                continue
+            if name.endswith("_scale_inv"):
+                base_k = name[: -len("_scale_inv")]
+                shard_scales[base_k] = value
+                if base_k in deferred_fp8:
+                    _dispatch_tensor(base_k, _dequantize_fp8(deferred_fp8.pop(base_k), value))
+                else:
+                    deferred_scales[base_k] = value
+            else:
+                shard_raw[name] = value
+
+        for name, value in shard_raw.items():
+            if "float8" in str(value.dtype).lower():
+                scale = shard_scales.get(name)
+                if scale is None:
+                    scale = deferred_scales.pop(name, None)
+                if scale is None:
+                    deferred_fp8[name] = value.clone()
+                    continue
+                value = _dequantize_fp8(value, scale)
+            _dispatch_tensor(name, value)
+        del shard_data, shard_raw, shard_scales
+        gc.collect()
+
+    for name, value in deferred_fp8.items():
+        scale = deferred_scales.get(name)
+        val = _dequantize_fp8(value, scale) if scale is not None else value.float()
+        _dispatch_tensor(name, val)
+
+    if (
+        getattr(model, "_tied_lm_head_mirror", False)
+        and model.lm_head is not None
+        and "lm_head.weight" not in seen
+    ):
+        with tp.no_grad():
+            model.lm_head.weight.data = (
+                model.embed_tokens.weight.detach()
+                .to(device=model.lm_head.weight.device, dtype=model.lm_head.weight.dtype)
+                .clone()
+            )
+        seen.add("lm_head.weight")
+        loaded += 1
 
     if loaded != len(params):
         missing = sorted(set(params) - seen)
@@ -1346,17 +3218,201 @@ def load_generic_weights(
     return {"loaded": loaded, "shards": len(shards), "unexpected": len(unexpected)}
 
 
+def load_generic_weights_streaming_quantized(
+    model: GenericCausalLMForTraining,
+    model_path: str | Path,
+    *,
+    base_quant: str = "w4a16",
+    group_size: int = 128,
+) -> dict[str, int]:
+    """Low-RAM streaming shard loader: assigns dense weights directly to ``model.device``
+    and quantizes each MoE layer's routed experts to 3D W4A16/FP8 on GPU on arrival.
+
+    Requires ``GenericCausalLMForTraining(..., device="cuda", empty_experts=True)``. Peak host RAM
+    stays under ~3–4 GB even for 15B–35B MoE models on 24 GB consumer GPUs (e.g. RTX 3090).
+    """
+    import gc
+    import re
+
+    from megatrain.moe import quantize_3d_fp8, quantize_3d_w4a16
+
+    qmode = base_quant.lower().strip()
+    if qmode not in ("w4a16", "fp8"):
+        raise ValueError(f"Unsupported streaming base_quant={base_quant!r}")
+
+    root = Path(model_path)
+    shards = sorted(
+        p
+        for p in root.glob("*.safetensors")
+        if p.name != "mtp.safetensors" and not p.name.startswith("adapter_")
+    )
+    if not shards:
+        raise GenericTrainingModelError(f"no safetensors shards in {root}")
+
+    params = dict(model.named_parameters())
+    cfg = model.config
+    q_width = cfg.num_attention_heads * cfg.head_dim
+    kv_width = cfg.num_key_value_heads * cfg.head_dim
+    dev = model.device
+    dt = model.dtype
+    loaded = 0
+    seen: set[str] = set()
+    unexpected: list[str] = []
+    packed_layers = 0
+
+    exp_re = re.compile(
+        r"^layers\.(\d+)\.mlp\.experts\.(\d+)\.(gate_proj|up_proj|down_proj)\.weight$"
+    )
+    # Per-layer staging dict: layer_idx -> {proj: {e_idx: cpu_tensor}}
+    pending_experts: dict[int, dict[str, dict[int, tp.Tensor]]] = {}
+
+    def _assign(target: str, tensor: tp.Tensor, source_name: str) -> None:
+        nonlocal loaded
+        parameter = params.get(target)
+        if parameter is None:
+            unexpected.append(source_name)
+            return
+        if tuple(parameter.shape) != tuple(tensor.shape):
+            raise GenericTrainingModelError(
+                f"shape mismatch for {source_name} -> {target}: "
+                f"{tuple(parameter.shape)} vs {tuple(tensor.shape)}"
+            )
+        parameter.data = tensor.to(device=dev, dtype=dt)
+        if target not in seen:
+            seen.add(target)
+            loaded += 1
+
+    def _flush_layer_if_ready(layer_idx: int) -> None:
+        nonlocal packed_layers
+        bucket = pending_experts.get(layer_idx)
+        if bucket is None:
+            return
+        n_exp = int(cfg.num_experts)
+        if (
+            len(bucket.get("gate_proj", ())) < n_exp
+            or len(bucket.get("up_proj", ())) < n_exp
+            or len(bucket.get("down_proj", ())) < n_exp
+        ):
+            return
+        moe = model.layers[layer_idx].mlp
+        assert isinstance(moe, GenericTrainingMoE)
+        with tp.no_grad():
+            g_map = bucket["gate_proj"]
+            u_map = bucket["up_proj"]
+            d_map = bucket["down_proj"]
+            w_gu = (
+                tp.stack([tp.cat((g_map[i], u_map[i]), dim=0) for i in range(n_exp)])
+                .transpose(1, 2)
+                .to(device=dev, dtype=dt)
+                .contiguous()
+            )
+            w_dn = (
+                tp.stack([d_map[i] for i in range(n_exp)])
+                .transpose(1, 2)
+                .to(device=dev, dtype=dt)
+                .contiguous()
+            )
+            if qmode == "w4a16":
+                q_gu, s_gu = quantize_3d_w4a16(w_gu, group_size=group_size)
+                q_dn, s_dn = quantize_3d_w4a16(w_dn, group_size=group_size)
+                moe.register_buffer("_packed_w4_gu", q_gu)
+                moe.register_buffer("_packed_w4_s_gu", s_gu)
+                moe.register_buffer("_packed_w4_dn", q_dn)
+                moe.register_buffer("_packed_w4_s_dn", s_dn)
+                moe._packed_w4_group_size = int(group_size)
+            else:
+                fp8_gu, s_gu = quantize_3d_fp8(w_gu)
+                fp8_dn, s_dn = quantize_3d_fp8(w_dn)
+                moe.register_buffer("_packed_fp8_gu", fp8_gu)
+                moe.register_buffer("_packed_fp8_s_gu", s_gu)
+                moe.register_buffer("_packed_fp8_dn", fp8_dn)
+                moe.register_buffer("_packed_fp8_s_dn", s_dn)
+            moe._packed_w_gate_up = None
+            moe._packed_w_down = None
+            moe._packed_base_quant = qmode
+            del w_gu, w_dn
+        del pending_experts[layer_idx]
+        packed_layers += 1
+        if dev.type == "cuda":
+            tp.cuda.empty_cache()
+
+    for shard in shards:
+        shard_data = tp.load(str(shard), map_location="cpu", mmap=True)
+        for name, value in shard_data.items():
+            if name.endswith((".k_scale", ".v_scale", ".q_scale", "_scale_inv")):
+                continue
+            target = _hf_name_to_param(name, mlp_gated=cfg.mlp_gated)
+            m = exp_re.match(target)
+            if m:
+                l_idx = int(m.group(1))
+                e_idx = int(m.group(2))
+                proj = m.group(3)
+                b = pending_experts.setdefault(
+                    l_idx, {"gate_proj": {}, "up_proj": {}, "down_proj": {}}
+                )
+                b[proj][e_idx] = value.to(dtype=dt).clone()
+                _flush_layer_if_ready(l_idx)
+                continue
+
+            if target.endswith(".self_attn.qkv_proj.weight") or target.endswith(
+                ".self_attn.qkv_proj.bias"
+            ):
+                field = "weight" if target.endswith(".weight") else "bias"
+                layer_prefix = target.rsplit(".self_attn.", 1)[0]
+                q_t, k_t, v_t = value.split((q_width, kv_width, kv_width), dim=0)
+                _assign(f"{layer_prefix}.self_attn.q_proj.{field}", q_t, name)
+                _assign(f"{layer_prefix}.self_attn.k_proj.{field}", k_t, name)
+                _assign(f"{layer_prefix}.self_attn.v_proj.{field}", v_t, name)
+                continue
+
+            if target.endswith(".gate_up_proj.weight") or target.endswith(".gate_up_proj.bias"):
+                field = "weight" if target.endswith(".weight") else "bias"
+                mlp_prefix = target[: -len(f".gate_up_proj.{field}")]
+                half = int(value.shape[0]) // 2
+                g_t, u_t = value.split((half, half), dim=0)
+                _assign(f"{mlp_prefix}.gate_proj.{field}", g_t, name)
+                _assign(f"{mlp_prefix}.up_proj.{field}", u_t, name)
+                continue
+
+            if target == "lm_head.weight" and model.config.tie_word_embeddings:
+                continue
+            _assign(target, value, name)
+        del shard_data
+        gc.collect()
+
+    if pending_experts:
+        raise GenericTrainingModelError(
+            f"Incomplete MoE experts left unpacked in layers: {sorted(pending_experts.keys())}"
+        )
+    if loaded != len(params):
+        missing = sorted(set(params) - seen)
+        raise GenericTrainingModelError(
+            f"loaded {loaded}/{len(params)} dense parameters; missing={missing[:5]}"
+        )
+    return {
+        "loaded_dense": loaded,
+        "packed_moe_layers": packed_layers,
+        "shards": len(shards),
+        "unexpected": len(unexpected),
+    }
+
+
 __all__ = [
     "CausalLMGeometry",
     "GenericCausalLMConfig",
     "GenericCausalLMForTraining",
+    "GenericTrainingGatedDeltaNet",
     "GenericTrainingMLA",
     "GenericTrainingModelError",
     "GenericTrainingPlainMLP",
     "GenericTrainingRotary",
+    "MTPOutput",
     "ManifestCausalLMForTraining",
+    "MultiTokenPredictionHead",
     "OffsetRMSNorm",
     "PortableRotaryCache",
     "RotaryCache",
     "load_generic_weights",
+    "load_generic_weights_streaming_quantized",
+    "load_mtp_weights",
 ]

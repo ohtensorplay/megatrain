@@ -40,6 +40,8 @@ class TrainerConfig:
     amp_dtype: str = "float16"
     """float16 (with GradScaler) | bfloat16 (no scaler, needs sm80+).
     bfloat16 avoids scaling/unscaling and is usually faster on Ampere+."""
+    gradient_checkpointing: bool = False
+    """Enable activation checkpointing on policies exposing ``enable_gradient_checkpointing``."""
     ce_chunk_tokens: int | None = None
     """Cap cross-entropy rows per chunk to bound peak log_softmax memory."""
 

@@ -181,6 +181,12 @@ class TrainingRecipeSpace:
                 default=None,
                 description="Cross-entropy chunk cap to bound logits peak memory",
             ),
+            SearchDimension(
+                "gradient_checkpointing",
+                "bool",
+                default=False,
+                description="Activation checkpointing to bound peak activation memory",
+            ),
         ]
         if device.startswith("cuda"):
             dims.extend(

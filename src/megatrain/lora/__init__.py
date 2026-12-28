@@ -11,6 +11,7 @@ Layout:
 
 from .base import LoraConfig, LoRAError, LoRALinear, LoRAState, inject_lora, load_lora
 from .dora import DoRAConfig, DoRALinear, DoRAState, inject_dora
+from .merge import merge_adapter_into_checkpoint, merge_lora
 from .qlora import (
     NF4Linear,
     QLoRAConfig,
@@ -19,12 +20,20 @@ from .qlora import (
     inject_qlora,
     quantize_nf4,
 )
+from .quant_base import (
+    FrozenFP8Linear,
+    FrozenInt4Linear,
+    inject_quant_lora,
+    quantize_linears_w4a16,
+)
 from .variants import lora_plus_optimizer, rslora_scaling
 
 __all__ = [
     "DoRAConfig",
     "DoRALinear",
     "DoRAState",
+    "FrozenFP8Linear",
+    "FrozenInt4Linear",
     "LoRAError",
     "LoRALinear",
     "LoRAState",
@@ -36,8 +45,12 @@ __all__ = [
     "inject_dora",
     "inject_lora",
     "inject_qlora",
+    "inject_quant_lora",
     "load_lora",
     "lora_plus_optimizer",
+    "merge_adapter_into_checkpoint",
+    "merge_lora",
+    "quantize_linears_w4a16",
     "quantize_nf4",
     "rslora_scaling",
 ]

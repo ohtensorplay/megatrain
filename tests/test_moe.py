@@ -114,3 +114,202 @@ def test_shared_experts_are_always_on() -> None:
 def test_prepare_expert_parallel_needs_a_mixture_block() -> None:
     with pytest.raises(ValueError, match="MoE"):
         prepare_expert_parallel(tp.nn.Linear(4, 4), None)
+
+
+def test_dora_low_rank_direction_norm_exact_algebraic_parity():
+    """Verify O(out*r) low-rank Gram identity matches dense FP32 ||W + s*B@A||_2."""
+    from megatrain.lora.dora import DoRAConfig, DoRALinear
+
+    tp.manual_seed(2026)
+    base = tp.nn.Linear(32, 48, bias=False, dtype=tp.float32)
+    layer = DoRALinear(base, DoRAConfig(r=8, lora_alpha=16, use_rslora=True))
+    with tp.no_grad():
+        layer.lora_B.copy_(tp.randn_like(layer.lora_B) * 0.25)
+        dense_ref = (
+            (
+                (
+                    base.weight.float()
+                    + (layer.lora_B.float() @ layer.lora_A.float()) * layer.scaling
+                )
+                ** 2
+            )
+            .sum(dim=1)
+            .sqrt()
+        )
+        fast_norm = layer._direction_norm()
+    assert float((dense_ref - fast_norm).abs().max().item()) < 1e-5
+
+
+def test_generic_moe_3d_packed_dora_grouped_gemm_and_peft_export_cuda():
+    """Verify zero-copy GroupedMM + 3D packed DoRA + Triton GroupedRowScale parity on CUDA."""
+    if not tp.cuda.is_available():
+        pytest.skip("CUDA unavailable")
+    from megainfer.contracts.geometry import CausalLMGeometry
+
+    from megatrain.lora import DoRAConfig, inject_dora, lora_plus_optimizer
+    from megatrain.models.generic_causal_lm import GenericTrainingMoE
+
+    tp.manual_seed(123)
+    cfg = CausalLMGeometry(
+        model_type="minicpm5_moe",
+        vocab_size=64,
+        hidden_size=64,
+        intermediate_size=128,
+        moe_intermediate_size=32,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=16,
+        max_position_embeddings=256,
+        num_experts=8,
+        experts_per_token=2,
+        moe_scoring_func="sigmoid",
+        moe_use_score_bias=True,
+        norm_topk_prob=True,
+        routed_scaling_factor=2.0,
+        shared_expert_intermediate_size=32,
+    )
+    moe_ref = GenericTrainingMoE(cfg, device="cuda", dtype=tp.bfloat16)
+    moe_fast = GenericTrainingMoE(cfg, device="cuda", dtype=tp.bfloat16)
+    moe_fast.load_state_dict(moe_ref.state_dict())
+
+    dcfg = DoRAConfig(
+        r=8, lora_alpha=16, target_modules=("gate_proj", "up_proj", "down_proj"), use_rslora=True
+    )
+    tp.manual_seed(77)
+    st_ref = inject_dora(moe_ref, dcfg)
+    tp.manual_seed(77)
+    st_fast = inject_dora(moe_fast, dcfg)
+    with tp.no_grad():
+        for k in st_ref.layers:
+            rb = tp.randn_like(st_ref.layers[k].lora_B) * 0.05
+            st_ref.layers[k].lora_B.copy_(rb)
+            st_fast.layers[k].lora_B.copy_(rb)
+
+    assert (
+        moe_fast.pack_experts_and_adapters(pack_adapters=True, adapter_state=st_fast, moe_prefix="")
+        is True
+    )
+    assert st_fast.parameter_count == st_ref.parameter_count
+    sd_ref, sd_fast = st_ref.state_dict(), st_fast.state_dict()
+    assert set(sd_ref) == set(sd_fast)
+    assert (
+        max(float((sd_ref[k].float() - sd_fast[k].float()).abs().max().item()) for k in sd_ref)
+        == 0.0
+    )
+
+    x_ref = tp.randn((2, 16, 64), device="cuda", dtype=tp.bfloat16, requires_grad=True)
+    x_fast = x_ref.detach().clone().requires_grad_(True)
+    moe_ref._classify_grouped_cuda_mode = lambda: None
+    y_ref = moe_ref(x_ref)
+    y_fast = moe_fast(x_fast)
+    assert float((y_ref.float() - y_fast.float()).abs().max().item()) < 0.03
+    y_ref.float().sum().backward()
+    y_fast.float().sum().backward()
+    assert float((x_ref.grad.float() - x_fast.grad.float()).abs().max().item()) < 0.05
+
+    opt = lora_plus_optimizer(st_fast, lr=1e-3, ratio=8.0, fused=True)
+    opt.step()
+
+
+def test_packed_quantized_moe_w4a16_fp8_and_kv_cache_cuda():
+    """Verify 3D Packed W4A16/FP8 MoE + Triton dequant + adapter reload + KV-cache parity."""
+    if not tp.cuda.is_available():
+        pytest.skip("CUDA required")
+    from megainfer.contracts.geometry import CausalLMGeometry
+
+    from megatrain.lora import LoraConfig, inject_lora, lora_plus_optimizer
+    from megatrain.models.generic_causal_lm import GenericCausalLMForTraining
+    from megatrain.moe import dequantize_3d_w4a16, quantize_3d_w4a16
+
+    tp.manual_seed(2026)
+    w = tp.randn((8, 128, 256), device="cuda", dtype=tp.bfloat16) * 0.05
+    qw, sc = quantize_3d_w4a16(w, group_size=128)
+    assert (
+        float(
+            (
+                dequantize_3d_w4a16(qw, sc, group_size=128, dtype=tp.bfloat16)
+                - dequantize_3d_w4a16(qw.cpu(), sc.cpu(), group_size=128, dtype=tp.bfloat16).to(
+                    "cuda"
+                )
+            )
+            .abs()
+            .max()
+            .item()
+        )
+        == 0.0
+    )
+
+    cfg = CausalLMGeometry(
+        model_type="minicpm5_moe",
+        vocab_size=64,
+        hidden_size=256,
+        intermediate_size=256,
+        moe_intermediate_size=128,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=64,
+        max_position_embeddings=512,
+        num_experts=8,
+        experts_per_token=2,
+        moe_scoring_func="sigmoid",
+        moe_use_score_bias=True,
+        norm_topk_prob=True,
+        routed_scaling_factor=1.0,
+        shared_expert_intermediate_size=128,
+        attn_output_gate=True,
+    )
+    for qmode in ("w4a16", "fp8"):
+        model = GenericCausalLMForTraining(cfg, device="cpu", dtype=tp.bfloat16)
+        st = inject_lora(
+            model,
+            LoraConfig(
+                r=8,
+                lora_alpha=16,
+                target_modules=(
+                    "q_proj",
+                    "k_proj",
+                    "v_proj",
+                    "o_proj",
+                    "gate_proj",
+                    "up_proj",
+                    "down_proj",
+                ),
+                use_rslora=True,
+            ),
+        )
+        assert (
+            model.pack_moe_experts(
+                adapter_state=st, pack_adapters=True, base_quant=qmode, group_size=128
+            )
+            == 2
+        )
+        model.to("cuda")
+        model.device = tp.device("cuda")
+        opt = lora_plus_optimizer(st, lr=1e-4, ratio=16.0, fused=True)
+        ids = tp.randint(0, 64, (2, 24), device="cuda", dtype=tp.long)
+        opt.zero_grad(set_to_none=True)
+        loss = model(ids).float().square().mean()
+        loss.backward()
+        opt.step()
+        assert bool(tp.isfinite(loss))
+
+        # Round-trip adapter checkpoint restore into 3D packed MoE
+        sd = st.state_dict()
+        assert (
+            model.layers[0].mlp.load_packed_adapter_state("layers.0.mlp", sd, strict=True) == 8 * 6
+        )
+
+        # KV-cache parity
+        model.eval()
+        with tp.no_grad():
+            full_logits = model(ids)
+            prefill, pkv = model(ids[:, :-4], use_cache=True)
+            parts = [prefill]
+            for step in range(4):
+                tok = ids[:, -4 + step : (-3 + step if step < 3 else None)]
+                sl, pkv = model(tok, past_key_values=pkv, use_cache=True)
+                parts.append(sl)
+            cached = tp.cat(parts, dim=1)
+            assert float((full_logits.float() - cached.float()).abs().max().item()) < 0.03

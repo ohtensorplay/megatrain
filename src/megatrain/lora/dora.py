@@ -27,7 +27,7 @@ import tensorplay.nn as nn
 import tensorplay.nn.functional as F
 from tensorplay.nn import init as nn_init
 
-from .base import LoRAError
+from .base import LoRAError, _is_linear_like
 
 
 @dataclass(frozen=True, slots=True)
@@ -86,22 +86,40 @@ class DoRALinear(nn.Module):
         )
         nn_init.kaiming_uniform_(self.lora_A.data, a=5**0.5)
         nn_init.zeros_(self.lora_B.data)
-        weight_norm = (base.weight.detach().to(tp.float32) ** 2).sum(dim=1).sqrt().to(dtype)
-        self.magnitude = nn.Parameter(weight_norm, requires_grad=True)
+        w_f32 = base.weight.detach().to(tp.float32)
+        base_norm_sq = (w_f32 * w_f32).sum(dim=1)
+        self.register_buffer("_base_weight_norm_sq", base_norm_sq, persistent=False)
+        self.magnitude = nn.Parameter(base_norm_sq.sqrt().to(dtype), requires_grad=True)
         self.dropout = nn.Dropout(config.lora_dropout) if config.lora_dropout > 0 else None
         self.scaling = config.scaling
 
     def _direction_norm(self) -> Any:
-        weight = self.base.weight.detach().to(tp.float32)
-        delta = (self.lora_B.to(tp.float32) @ self.lora_A.to(tp.float32)) * self.scaling
-        return ((weight + delta) ** 2).sum(dim=1).sqrt().detach().to(self.magnitude.dtype)
+        # Exact low-rank identity avoiding O(out * in) FP32 dense materialization:
+        # ||W + s * B @ A||_2^2 = ||W||_2^2 + 2s * sum_k B[:,k] (A W^T)[k,:]
+        #                       + s^2 * sum_k (B (A A^T))[:,k] B[:,k]
+        with tp.no_grad():
+            a_det = self.lora_A.detach()
+            b_f = self.lora_B.detach().to(tp.float32)
+            base_w = self.base.weight.detach()
+            aw = F.linear(a_det.to(base_w.dtype), base_w).to(tp.float32)  # [r, out]
+            a_f = a_det.to(tp.float32)
+            aa_t = a_f @ a_f.t()  # [r, r]
+            s = float(self.scaling)
+            cross = (b_f * aw.t()).sum(dim=1)
+            delta_sq = ((b_f @ aa_t) * b_f).sum(dim=1)
+            norm_sq = (
+                self._base_weight_norm_sq.to(device=b_f.device, dtype=tp.float32)
+                + (2.0 * s) * cross
+                + (s * s) * delta_sq
+            )
+            return norm_sq.clamp(min=1.0e-12).sqrt().to(self.magnitude.dtype)
 
     def forward(self, x: Any) -> Any:
         base_out = self.base(x)
         source = self.dropout(x) if self.dropout is not None else x
         source = source.to(self.lora_A.dtype)
         delta = F.linear(F.linear(source, self.lora_A), self.lora_B) * self.scaling
-        scale = (self.magnitude / self._direction_norm()).reshape(1, 1, -1)
+        scale = self.magnitude / self._direction_norm()
         result = scale * (base_out + delta)
         if self.training and self.dropout is not None:
             correction = self.base(source - x)
@@ -115,15 +133,23 @@ class DoRAState:
     def __init__(self, config: DoRAConfig, layers: dict[str, DoRALinear]) -> None:
         self.config = config
         self.layers = layers
+        self.packed_moes: dict[str, Any] = {}
 
     @property
     def parameter_count(self) -> int:
-        return sum(
+        layer_cnt = sum(
             int(p.numel())
             for layer in self.layers.values()
             for p in layer.parameters()
             if p.requires_grad
         )
+        moe_cnt = sum(
+            int(p.numel())
+            for moe in self.packed_moes.values()
+            for grp in moe.packed_adapter_param_groups()
+            for p in grp
+        )
+        return layer_cnt + moe_cnt
 
     def state_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {}
@@ -131,6 +157,8 @@ class DoRAState:
             out[f"{name}.lora_A.default.weight"] = layer.lora_A.data
             out[f"{name}.lora_B.default.weight"] = layer.lora_B.data
             out[f"{name}.lora_magnitude_vector.default.weight"] = layer.magnitude.data
+        for prefix, moe in self.packed_moes.items():
+            out.update(moe.export_packed_adapter_state(prefix))
         return out
 
     def export(self, directory: str | Path) -> None:
@@ -161,7 +189,7 @@ def inject_dora(model: nn.Module, config: DoRAConfig | None = None) -> DoRAState
     for name, module in list(model.named_modules()):
         if name.rsplit(".", 1)[-1] not in targets:
             continue
-        if not isinstance(module, nn.Linear) or isinstance(module, DoRALinear):
+        if not _is_linear_like(module) or isinstance(module, DoRALinear):
             continue
         parent = model
         parts = name.split(".")

@@ -5,28 +5,33 @@
 The architecture follows the published Qwen4 geometry: a stack of gated delta
 net (linear attention) layers and sparse-attention layers, mixture-of-experts
 feed-forward blocks with one shared expert, four gated residual streams
-(hyper-connections) and a learned stream contraction before the language-model
-head. Rotation is partial and applied to the attention queries and keys.
+(hyper-connections), a learned stream contraction before the language-model
+head, Per-Layer N-gram Lexical Embeddings (PLE / Engram), and Multi-Token
+Prediction (MTP) auxiliary heads. Rotation is partial and applied to the
+attention queries and keys.
 
-This module owns the autograd path only. The checkpoint contract (config
-parsing) and the serving forward live in the serving model package; the expert
-parallel collectives live in :mod:`megatrain.moe`.
+This module owns the autograd path only. The serving runtime lives in
+``MegaInfer``; expert-parallel collectives live in :mod:`megatrain.moe`;
+reusable MTP blocks live in :mod:`megatrain.models.mtp`.
 
-Not implemented here: the lexical (per-layer n-gram) embedding and multi-token
-prediction heads. Both are frozen or auxiliary parameters that do not take part
-in the language-model gradient, and their tables are far larger than a
-single-device training run, so a scaled run is not a faithful reproduction of
-their behaviour.
+For single-GPU training of large checkpoints (such as ``Qwen4-35B-A3B`` whose
+frozen PLE n-gram tables total ~40 GB in BF16 / ~20 GB in FP8), PLE defaults to
+CPU-resident sharded storage (``ple_cpu_offload=True`` above threshold, 0 bytes
+GPU VRAM) with on-the-fly cast of only the gathered ``[batch, seq, ple_dim]``
+slice to the accelerator while keeping all per-layer PLE projections, norms,
+and causal dilated convolutions fully differentiable on GPU.
 """
 
 from __future__ import annotations
 
 import json
 import math
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import tensorplay as tp
 import tensorplay.nn as nn
 import tensorplay.nn.functional as F
@@ -35,19 +40,32 @@ from tensorplay.nn.modules.linear import Linear
 from tensorplay.nn.modules.module import Module
 
 from ..moe import MoE
+from .mtp import MTPOutput, MultiTokenPredictionHead, load_mtp_weights
 
 __all__ = [
     "GatedDeltaNet",
     "GatedResidualMixer",
+    "MTPOutput",
+    "MultiTokenPredictionHead",
     "Qwen4ConfigError",
+    "Qwen4DecoderLayer",
     "Qwen4ForCausalLM",
+    "Qwen4PLEEmbedding",
+    "Qwen4PerLayerLexicalEmbedding",
     "Qwen4TextConfig",
     "QwenSparseAttention",
     "chunk_gated_delta_rule",
+    "compute_ple_ngram_rows",
 ]
 
 _LINEAR = "linear_attention"
 _FULL = "full_attention"
+_PLE_AUTO_OFFLOAD_THRESHOLD_BYTES = 16 * 1024 * 1024
+_PLE_STRIP_PREFIXES = (
+    "model.language_model.",
+    "language_model.model.",
+    "model.",
+)
 
 
 class Qwen4ConfigError(ValueError):
@@ -99,6 +117,10 @@ class Qwen4TextConfig:
     bos_token_id: int
     eos_token_id: int
     extra: dict[str, Any] = field(default_factory=dict)
+    heads_per_ngram: int = 0
+    split_ngram_parts: int = 0
+    mtp_num_hidden_layers: int = 0
+    make_ngram_vocab_size_divisible_by: int = 0
 
     @property
     def rotary_dim(self) -> int:
@@ -116,6 +138,32 @@ class Qwen4TextConfig:
     def has_moe(self) -> bool:
         return self.num_experts > 1
 
+    @property
+    def effective_heads_per_ngram(self) -> int:
+        explicit = self.heads_per_ngram or int(self.extra.get("heads_per_ngram", 0) or 0)
+        return explicit if explicit > 0 else 1
+
+    @property
+    def effective_split_ngram_parts(self) -> int:
+        explicit = self.split_ngram_parts or int(self.extra.get("split_ngram_parts", 0) or 0)
+        return explicit if explicit > 0 else 1
+
+    @property
+    def effective_mtp_layers(self) -> int:
+        return self.mtp_num_hidden_layers or int(self.extra.get("mtp_num_hidden_layers", 0) or 0)
+
+    @property
+    def effective_ngram_divisible_by(self) -> int:
+        return self.make_ngram_vocab_size_divisible_by or int(
+            self.extra.get("make_ngram_vocab_size_divisible_by", 0) or 0
+        )
+
+    @property
+    def ple_num_heads(self) -> int:
+        if self.ngram_size < 2:
+            return 0
+        return (self.ngram_size - 1) * self.effective_heads_per_ngram
+
     def is_linear(self, layer_index: int) -> bool:
         return self.layer_types[layer_index] == _LINEAR
 
@@ -123,7 +171,7 @@ class Qwen4TextConfig:
         return self.layer_types[layer_index] == _FULL
 
     def has_lexical_embedding(self, layer_index: int) -> bool:
-        return layer_index + 1 in self.ple_layer_ids
+        return 0 <= layer_index < self.num_hidden_layers and (layer_index + 1) in self.ple_layer_ids
 
     @classmethod
     def from_dict(cls, payload: dict[str, Any]) -> Qwen4TextConfig:
@@ -205,12 +253,20 @@ class Qwen4TextConfig:
             eos_token_id=int(text.get("eos_token_id", 0)),
             extra={
                 "mtp_num_hidden_layers": text.get("mtp_num_hidden_layers", 0),
+                "mtp_intermediate_size": text.get("mtp_intermediate_size", 0),
+                "intermediate_size": text.get("intermediate_size", 0),
                 "split_ngram_parts": text.get("split_ngram_parts", 0),
                 "heads_per_ngram": text.get("heads_per_ngram", 0),
                 "make_ngram_vocab_size_divisible_by": text.get(
                     "make_ngram_vocab_size_divisible_by", 0
                 ),
             },
+            heads_per_ngram=int(text.get("heads_per_ngram", 0)),
+            split_ngram_parts=int(text.get("split_ngram_parts", 0)),
+            mtp_num_hidden_layers=int(text.get("mtp_num_hidden_layers", 0)),
+            make_ngram_vocab_size_divisible_by=int(
+                text.get("make_ngram_vocab_size_divisible_by", 0)
+            ),
         )
         config._validate()
         return config
@@ -243,6 +299,15 @@ class Qwen4TextConfig:
                 raise Qwen4ConfigError("a mixture of experts needs a positive expert width")
         if self.output_gate_type not in ("sigmoid", "silu", "none"):
             raise Qwen4ConfigError(f"unsupported output_gate_type {self.output_gate_type!r}")
+        active_ple = [lid for lid in self.ple_layer_ids if 1 <= lid <= self.num_hidden_layers]
+        if active_ple and self.ple_embed_dim > 0:
+            if self.ngram_size < 2:
+                raise Qwen4ConfigError("PLE requires ngram_size >= 2 when ple_embed_dim > 0")
+            if self.ple_embed_dim % self.ple_num_heads != 0:
+                raise Qwen4ConfigError(
+                    f"ple_embed_dim ({self.ple_embed_dim}) must be divisible by "
+                    f"(ngram_size - 1) * heads_per_ngram ({self.ple_num_heads})"
+                )
 
 
 # -- normalization ---------------------------------------------------------
@@ -310,6 +375,43 @@ def _l2norm(x, eps: float = 1e-6):
     return (xf / (xf.square().sum(dim=-1, keepdim=True) + eps).sqrt()).to(x.dtype)
 
 
+def _invert_unit_lower_triangular(strict_lower):
+    """Exact O(log C) inverse of ``(I - strict_lower)`` via block Schur complement.
+
+    Avoids Neumann-series matrix powers ``A^k`` (whose binomial intermediates
+    explode past ``1e17`` and overflow/cancel to NaN at ``chunk_size=64`` when
+    keys are correlated on slow-decay heads). Every intermediate block is an
+    exact ``O(1)`` sub-block inverse, using ``~15x`` fewer FLOPs with full
+    autograd support.
+    """
+    c = strict_lower.shape[-1]
+    lead = strict_lower.shape[:-2]
+    if c <= 1:
+        return tp.ones((*lead, c, c), dtype=strict_lower.dtype, device=strict_lower.device)
+    p2 = 1 << (c - 1).bit_length()
+    if p2 != c:
+        pad = p2 - c
+        padded = F.pad(strict_lower, (0, pad, 0, pad))
+        return _invert_unit_lower_triangular(padded)[..., :c, :c]
+
+    inv = tp.ones((*lead, p2, 1, 1), dtype=strict_lower.dtype, device=strict_lower.device)
+    b = 1
+    while b < p2:
+        n_pairs = p2 // (2 * b)
+        inv_pairs = inv.reshape(*lead, n_pairs, 2, b, b)
+        inv_11 = inv_pairs[..., 0, :, :]
+        inv_22 = inv_pairs[..., 1, :, :]
+        blk = strict_lower.reshape(*lead, n_pairs, 2, b, n_pairs, 2, b)
+        a_21 = blk.diagonal(dim1=-6, dim2=-3)[..., 1, :, 0, :, :].movedim(-1, -3)
+        inv_21 = (inv_22 @ a_21) @ inv_11
+        zeros = tp.zeros_like(inv_11)
+        top = tp.cat((inv_11, zeros), dim=-1)
+        bot = tp.cat((inv_21, inv_22), dim=-1)
+        inv = tp.cat((top, bot), dim=-2)
+        b *= 2
+    return inv.squeeze(-3)
+
+
 def chunk_gated_delta_rule(
     q,
     k,
@@ -319,6 +421,8 @@ def chunk_gated_delta_rule(
     *,
     scale: float | None = None,
     chunk_size: int = 64,
+    initial_state=None,
+    return_final_state: bool = False,
 ):
     """Chunked gated delta rule.
 
@@ -330,12 +434,24 @@ def chunk_gated_delta_rule(
         o_t = q_t^T S_t
 
     evaluated a chunk at a time. The within-chunk inverse of the unit lower
-    triangular system is built by repeated squaring instead of row substitution,
-    which turns a 64-step Python loop into ``log2(chunk_size)`` matrix products.
+    triangular system ``(I - inner)`` is solved via bottom-up 2x2 block Schur
+    complement (``O(log2(chunk_size))`` depth, zero catastrophic matrix powers,
+    exact ``O(1)`` sub-block inverses), and all state-independent chunk
+    projections are hoisted out of the inter-chunk loop as single batched GEMMs.
     """
     batch, heads, tokens, key_dim = k.shape
     value_dim = v.shape[-1]
     scale = key_dim**-0.5 if scale is None else scale
+    if tokens == 0:
+        empty = tp.empty((batch, heads, 0, value_dim), dtype=tp.float32, device=q.device)
+        if return_final_state:
+            st0 = (
+                initial_state.to(dtype=tp.float32, device=q.device)
+                if initial_state is not None
+                else tp.zeros((batch, heads, key_dim, value_dim), dtype=tp.float32, device=q.device)
+            )
+            return empty, st0
+        return empty
     pad = (-tokens) % chunk_size
     if pad:
         q = F.pad(q, (0, 0, 0, pad))
@@ -349,49 +465,51 @@ def chunk_gated_delta_rule(
     q = q.float() * scale
     k = k.float()
     v = v.float()
-    v_beta = v * beta.float().unsqueeze(-1)
-    k_beta = k * beta.float().unsqueeze(-1)
+    beta_f = beta.float().unsqueeze(-1)
+    v_beta = v * beta_f
+    k_beta = k * beta_f
 
     shape = (batch, heads, chunks, chunk_size, -1)
     q, k, v, k_beta, v_beta = [x.reshape(shape) for x in (q, k, v, k_beta, v_beta)]
     g = g.float().reshape(batch, heads, chunks, chunk_size).cumsum(dim=-1)
 
-    decay = (g.unsqueeze(-1) - g.unsqueeze(-2)).tril().exp().tril()
+    decay = (g.unsqueeze(-1) - g.unsqueeze(-2)).tril().clamp(max=0.0).exp().tril()
     inner = -(k_beta @ k.transpose(-1, -2) * decay).tril(diagonal=-1)
+    inverse = _invert_unit_lower_triangular(inner)
 
-    # (I - inner)^-1 = (I + inner)(I + inner^2)(I + inner^4)... since inner is
-    # nilpotent with index chunk_size.
-    inverse = tp.eye(chunk_size, dtype=inner.dtype, device=inner.device) + inner
-    power = inner
-    for _ in range(int(math.ceil(math.log2(chunk_size)))):
-        power = power @ power
-        inverse = inverse + inverse @ power
-
+    g_exp = g.clamp(max=0.0).exp()
     value = inverse @ v_beta
-    k_cumdecay = inverse @ (k_beta * g.exp().unsqueeze(-1))
+    k_cumdecay = inverse @ (k_beta * g_exp.unsqueeze(-1))
 
-    state = tp.zeros((batch, heads, key_dim, value_dim), dtype=q.dtype, device=q.device)
+    # Hoist all state-independent per-chunk ops outside the sequential state loop.
+    attn_all = q @ k.transpose(-1, -2) * decay
+    q_scaled = q * g_exp.unsqueeze(-1)
+    last_exp = g_exp[..., -1].unsqueeze(-1).unsqueeze(-1)
+    k_decay_t = (k * (g[..., -1:] - g).clamp(max=0.0).exp().unsqueeze(-1)).transpose(-1, -2)
+
+    state = (
+        initial_state.to(dtype=q.dtype, device=q.device)
+        if initial_state is not None
+        else tp.zeros((batch, heads, key_dim, value_dim), dtype=q.dtype, device=q.device)
+    )
     outputs = []
-    causal = tp.ones((chunk_size, chunk_size), dtype=tp.bool, device=q.device).tril()
-    for index in range(chunks):
-        q_i, k_i = q[:, :, index], k[:, :, index]
-        attn = (q_i @ k_i.transpose(-1, -2) * decay[:, :, index]).masked_fill(
-            causal.logical_not(), 0.0
-        )
-        v_new = value[:, :, index] - k_cumdecay[:, :, index] @ state
-        attn_inter = (q_i * g[:, :, index].exp().unsqueeze(-1)) @ state
-        outputs.append(attn_inter + attn @ v_new)
-        last = g[:, :, index, -1].exp()
-        state = (
-            state * last.unsqueeze(-1).unsqueeze(-1)
-            + (
-                k_i * (g[:, :, index, -1].unsqueeze(-1) - g[:, :, index]).exp().unsqueeze(-1)
-            ).transpose(-1, -2)
-            @ v_new
-        )
+    for v_c, kc_c, qs_c, attn_c, le_c, kd_c in zip(
+        value.unbind(dim=2),
+        k_cumdecay.unbind(dim=2),
+        q_scaled.unbind(dim=2),
+        attn_all.unbind(dim=2),
+        last_exp.unbind(dim=2),
+        k_decay_t.unbind(dim=2),
+        strict=True,
+    ):
+        v_new = v_c - kc_c @ state
+        outputs.append(qs_c @ state + attn_c @ v_new)
+        state = state * le_c + kd_c @ v_new
 
-    out = tp.stack(outputs, dim=2).reshape(batch, heads, total, value_dim)
-    return out[:, :, :tokens]
+    out = tp.stack(outputs, dim=2).reshape(batch, heads, total, value_dim)[:, :, :tokens]
+    if return_final_state:
+        return out, state
+    return out
 
 
 class GatedDeltaNet(Module):
@@ -671,6 +789,675 @@ class GatedResidualMixer(Module):
         return x + (inject.unsqueeze(-1) * update.unsqueeze(-2)).reshape(x.shape)
 
 
+# -- per-layer n-gram lexical embedding (PLE / Engram) ---------------------
+def compute_ple_ngram_rows(
+    input_ids: tp.Tensor | np.ndarray,
+    *,
+    ngram_size: int,
+    heads_per_ngram: int,
+    eos_token_id: int,
+    layer_multipliers: np.ndarray,
+    ngram_heads_offsets: np.ndarray,
+    ngram_heads_vocab_sizes: np.ndarray,
+) -> np.ndarray:
+    """Compute PLE n-gram table row indices matching ``MegaInfer`` serving bit-for-bit.
+
+    At each token position ``t``, walks backwards up to ``ngram_size - 1`` tokens
+    and clamps all context positions at and beyond the first ``< 0`` or
+    ``eos_token_id`` boundary to ``eos_token_id``. Hashes orders
+    ``n = 2..ngram_size`` via 64-bit unsigned XOR-multiply
+    ``XOR_{j=0}^{n-1} ((ctx[j] * mult[j]) & 0xFFFFFFFFFFFFFFFF)`` and maps each
+    head ``hi = (n - 2) * heads_per_ngram + g`` to
+    ``(mixed % vocab_sizes[hi]) + offsets[hi]``.
+
+    Returns:
+        ``int64`` NumPy array of shape ``[batch, tokens, (ngram_size - 1) * heads_per_ngram]``.
+    """
+    if isinstance(input_ids, tp.Tensor):
+        cpu_ids = input_ids if input_ids.device.type == "cpu" else input_ids.to(device="cpu")
+        toks = cpu_ids.numpy().astype(np.int64, copy=False)
+    else:
+        toks = np.asarray(input_ids, dtype=np.int64)
+    squeeze_batch = False
+    if toks.ndim == 1:
+        toks = toks.reshape(1, -1)
+        squeeze_batch = True
+
+    b_sz, t_len = toks.shape
+    n_heads = (ngram_size - 1) * heads_per_ngram
+    if t_len == 0:
+        empty = np.empty((b_sz, 0, n_heads), dtype=np.int64)
+        return empty[0] if squeeze_batch else empty
+
+    ctx = np.empty((b_sz, t_len, ngram_size), dtype=np.int64)
+    ctx[:, :, 0] = toks
+    cut = np.zeros((b_sz, t_len), dtype=bool)
+    for s in range(1, ngram_size):
+        shifted = np.full((b_sz, t_len), eos_token_id, dtype=np.int64)
+        if s < t_len:
+            shifted[:, s:] = toks[:, : t_len - s]
+        bad = (shifted < 0) | (shifted == eos_token_id)
+        bad[:, : min(s, t_len)] = True
+        cut = cut | bad
+        ctx[:, :, s] = np.where(cut, eos_token_id, shifted)
+
+    ctx_u64 = ctx.view(np.uint64)
+    mult_u64 = np.asarray(layer_multipliers, dtype=np.int64).reshape(-1).view(np.uint64)
+    off_u64 = np.asarray(ngram_heads_offsets, dtype=np.int64).reshape(-1).view(np.uint64)
+    voc_u64 = np.asarray(ngram_heads_vocab_sizes, dtype=np.int64).reshape(-1).view(np.uint64)
+
+    rows = np.empty((b_sz, t_len, n_heads), dtype=np.int64)
+    with np.errstate(over="ignore"):
+        mixed = ctx_u64[:, :, 0] * mult_u64[0]
+        for n in range(2, ngram_size + 1):
+            mixed = mixed ^ (ctx_u64[:, :, n - 1] * mult_u64[n - 1])
+            base = (n - 2) * heads_per_ngram
+            for g in range(heads_per_ngram):
+                hi = base + g
+                rows[:, :, hi] = ((mixed % voc_u64[hi]) + off_u64[hi]).astype(np.int64)
+    return rows[0] if squeeze_batch else rows
+
+
+def _default_ple_hash_metadata(
+    config: Qwen4TextConfig,
+    layer_index: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, int]:
+    n_heads = config.ple_num_heads
+    base_vocab = max(1, config.ngram_vocab_size_base or config.vocab_size)
+    multipliers = np.asarray(
+        [
+            1_000_003 * (j + 1) + 2_000_003 * layer_index + (2 * j + 1)
+            for j in range(config.ngram_size)
+        ],
+        dtype=np.int64,
+    )
+    vocab_sizes = np.full((n_heads,), base_vocab, dtype=np.int64)
+    offsets = np.arange(n_heads, dtype=np.int64) * base_vocab
+    total_rows = int(n_heads * base_vocab)
+    div = config.effective_ngram_divisible_by
+    if div > 1 and total_rows % div != 0:
+        total_rows += div - (total_rows % div)
+    parts = config.effective_split_ngram_parts
+    if parts > 1 and total_rows % parts != 0:
+        total_rows += parts - (total_rows % parts)
+    return multipliers, offsets, vocab_sizes, total_rows
+
+
+def _elem_size_bytes(dtype: Any) -> int:
+    name = str(dtype).lower() if dtype is not None else "float32"
+    if "float8" in name or "int8" in name or "uint8" in name:
+        return 1
+    if "float16" in name or "bfloat16" in name or "half" in name:
+        return 2
+    if "float64" in name or "double" in name:
+        return 8
+    return 4
+
+
+def _resolve_ple_cpu_dtype(cpu_dtype: Any) -> Any:
+    if cpu_dtype is None:
+        return None
+    if isinstance(cpu_dtype, str):
+        key = cpu_dtype.lower()
+        if key in {"fp8", "float8", "float8_e4m3fn"}:
+            return tp.float8_e4m3fn
+        if key in {"bf16", "bfloat16"}:
+            return tp.bfloat16
+        if key in {"fp16", "float16", "half"}:
+            return tp.float16
+        if key in {"fp32", "float32", "float"}:
+            return tp.float32
+        raise Qwen4ConfigError(f"unsupported ple_cpu_dtype {cpu_dtype!r}")
+    return cpu_dtype
+
+
+class Qwen4PLEEmbedding(Module):
+    """N-gram table supporting 0-VRAM CPU offload (FP8/BF16/FP32) or on-device Embedding."""
+
+    def __init__(
+        self,
+        config: Qwen4TextConfig,
+        layer_index: int,
+        *,
+        cpu_offload: bool,
+        trainable_ple: bool = False,
+        cpu_dtype: Any = None,
+        pin_memory: bool = False,
+        device: Any = None,
+        dtype: Any = None,
+    ) -> None:
+        super().__init__()
+        if cpu_offload and trainable_ple:
+            raise Qwen4ConfigError(
+                "ple_cpu_offload=True cannot be combined with trainable_ple=True"
+            )
+        self.ngram_size = config.ngram_size
+        self.heads_per_ngram = config.effective_heads_per_ngram
+        self.num_heads = config.ple_num_heads
+        self.ple_embed_dim = config.ple_embed_dim
+        self.ple_head_dim = config.ple_embed_dim // self.num_heads
+        self.eos_token_id = config.eos_token_id
+        self.cpu_offload = cpu_offload
+        self.trainable_ple = trainable_ple
+        self.cpu_dtype = _resolve_ple_cpu_dtype(cpu_dtype)
+        self.pin_memory = bool(pin_memory)
+
+        mult, offsets, vocab_sizes, total_rows = _default_ple_hash_metadata(config, layer_index)
+        self.total_rows = total_rows
+
+        if self.cpu_offload:
+            self.ngram_embedding: nn.Embedding | None = None
+            self._cpu_layer_multipliers = mult
+            self._cpu_heads_offsets = offsets
+            self._cpu_heads_vocab_sizes = vocab_sizes
+            self._weight_scale: float = 1.0
+            self._cpu_shards: dict[int, tuple[tp.Tensor, bool]] = {}
+            self._ordered_shards: list[tuple[tp.Tensor, bool]] | None = None
+            self._shard_starts: np.ndarray | None = None
+            self._shard_ends: np.ndarray | None = None
+            init_dtype = self.cpu_dtype if self.cpu_dtype is not None else (dtype or tp.float32)
+            if "float8" in str(init_dtype).lower():
+                init_t = tp.zeros((total_rows, self.ple_head_dim), dtype=tp.float32).to(
+                    tp.float8_e4m3fn
+                )
+            else:
+                init_t = tp.zeros((total_rows, self.ple_head_dim), dtype=init_dtype)
+            self.set_cpu_shard(0, init_t, clear_existing=True)
+        else:
+            self.register_buffer(
+                "layer_multipliers",
+                tp.tensor(mult.tolist(), dtype=tp.long, device=device),
+            )
+            self.register_buffer(
+                "ngram_heads_offsets",
+                tp.tensor(offsets.tolist(), dtype=tp.long, device=device),
+            )
+            self.register_buffer(
+                "ngram_heads_vocab_sizes",
+                tp.tensor(vocab_sizes.tolist(), dtype=tp.long, device=device),
+            )
+            self.ngram_embedding = nn.Embedding(
+                total_rows,
+                self.ple_head_dim,
+                device=device,
+                dtype=dtype,
+            )
+            self.ngram_embedding.weight.requires_grad_(trainable_ple)
+
+    def _maybe_pin(self, cpu_tensor: tp.Tensor) -> tp.Tensor:
+        if self.pin_memory and tp.cuda.is_available() and hasattr(cpu_tensor, "pin_memory"):
+            return cpu_tensor.pin_memory()
+        return cpu_tensor
+
+    def set_hash_metadata(
+        self,
+        *,
+        layer_multipliers: tp.Tensor | np.ndarray | None = None,
+        ngram_heads_offsets: tp.Tensor | np.ndarray | None = None,
+        ngram_heads_vocab_sizes: tp.Tensor | np.ndarray | None = None,
+    ) -> None:
+        def _to_np(val: tp.Tensor | np.ndarray) -> np.ndarray:
+            if isinstance(val, tp.Tensor):
+                cpu_v = val if val.device.type == "cpu" else val.to(device="cpu")
+                return cpu_v.numpy().astype(np.int64, copy=True)
+            return np.asarray(val, dtype=np.int64).copy()
+
+        if self.cpu_offload:
+            if layer_multipliers is not None:
+                self._cpu_layer_multipliers = _to_np(layer_multipliers)
+            if ngram_heads_offsets is not None:
+                self._cpu_heads_offsets = _to_np(ngram_heads_offsets)
+            if ngram_heads_vocab_sizes is not None:
+                self._cpu_heads_vocab_sizes = _to_np(ngram_heads_vocab_sizes)
+            return
+
+        dev = self.ngram_embedding.weight.device if self.ngram_embedding is not None else "cpu"
+        with tp.no_grad():
+            if layer_multipliers is not None:
+                arr = _to_np(layer_multipliers)
+                self.layer_multipliers = tp.tensor(arr.tolist(), dtype=tp.long, device=dev)
+            if ngram_heads_offsets is not None:
+                arr = _to_np(ngram_heads_offsets)
+                self.ngram_heads_offsets = tp.tensor(arr.tolist(), dtype=tp.long, device=dev)
+            if ngram_heads_vocab_sizes is not None:
+                arr = _to_np(ngram_heads_vocab_sizes)
+                self.ngram_heads_vocab_sizes = tp.tensor(arr.tolist(), dtype=tp.long, device=dev)
+
+    def set_weight_scale(self, weight_scale: float | tp.Tensor) -> None:
+        if isinstance(weight_scale, tp.Tensor):
+            val = float(weight_scale.to(device="cpu").float().reshape(-1)[0].item())
+        else:
+            val = float(weight_scale)
+        if self.cpu_offload:
+            self._weight_scale = val
+
+    def set_cpu_shard(
+        self,
+        shard_index: int,
+        tensor: tp.Tensor,
+        *,
+        weight_scale: float | None = None,
+        clear_existing: bool = False,
+    ) -> None:
+        if not self.cpu_offload:
+            raise Qwen4ConfigError("set_cpu_shard requires cpu_offload=True")
+        if clear_existing:
+            self._cpu_shards.clear()
+        if weight_scale is not None:
+            self._weight_scale = float(weight_scale)
+
+        cpu_t = tensor.detach()
+        if cpu_t.device.type != "cpu":
+            cpu_t = cpu_t.to(device="cpu")
+
+        src_is_fp8 = "float8" in str(cpu_t.dtype).lower()
+        target_dt = self.cpu_dtype
+        if src_is_fp8:
+            u8_t = self._maybe_pin(cpu_t.contiguous().view(tp.uint8))
+            self._cpu_shards[shard_index] = (u8_t, True)
+        elif target_dt is not None and "float8" in str(target_dt).lower():
+            if len(self._cpu_shards) > 0 and shard_index not in self._cpu_shards:
+                raise Qwen4ConfigError(
+                    "on-the-fly FP8 PLE quantization requires one table or pre-quantized shards"
+                )
+            max_abs = float(cpu_t.float().abs().max().item()) if cpu_t.numel() > 0 else 0.0
+            scale = max(max_abs / 448.0, 1e-12)
+            self._weight_scale = scale
+            q_fp8 = (cpu_t.float() / scale).clamp(-448.0, 448.0).to(tp.float8_e4m3fn)
+            u8_t = self._maybe_pin(q_fp8.contiguous().view(tp.uint8))
+            self._cpu_shards[shard_index] = (u8_t, True)
+        else:
+            if target_dt is not None and cpu_t.dtype != target_dt:
+                cpu_t = cpu_t.to(dtype=target_dt)
+            self._cpu_shards[shard_index] = (self._maybe_pin(cpu_t.contiguous()), False)
+        self._ordered_shards = None
+
+    def _finalize_cpu_shards(self) -> None:
+        if self._ordered_shards is not None:
+            return
+        if not self._cpu_shards:
+            raise Qwen4ConfigError("CPU-offloaded PLE table has no loaded shards")
+        ordered: list[tuple[tp.Tensor, bool]] = []
+        starts: list[int] = []
+        ends: list[int] = []
+        cursor = 0
+        for idx in sorted(self._cpu_shards):
+            shard_t, is_fp8 = self._cpu_shards[idx]
+            ordered.append((shard_t, is_fp8))
+            starts.append(cursor)
+            cursor += int(shard_t.shape[0])
+            ends.append(cursor)
+        self._ordered_shards = ordered
+        self._shard_starts = np.asarray(starts, dtype=np.int64)
+        self._shard_ends = np.asarray(ends, dtype=np.int64)
+        self.total_rows = cursor
+
+    def _decode_cpu_piece(self, raw: tp.Tensor, is_fp8: bool) -> tp.Tensor:
+        if not is_fp8:
+            return raw
+        f32 = tp.nan_to_num(raw.view(tp.float8_e4m3fn).to(tp.float32), nan=0.0)
+        scale = float(np.float32(self._weight_scale))
+        return f32 * scale if scale != 1.0 else f32
+
+    def _lookup_cpu_offloaded(
+        self,
+        flat_rows: np.ndarray,
+        *,
+        target_device: Any,
+        target_dtype: Any,
+    ) -> tp.Tensor:
+        self._finalize_cpu_shards()
+        assert self._ordered_shards is not None
+        assert self._shard_starts is not None and self._shard_ends is not None
+
+        n_rows = int(flat_rows.shape[0])
+        is_cuda_target = getattr(target_device, "type", str(target_device)) == "cuda"
+        all_fp8 = all(is_fp8 for _, is_fp8 in self._ordered_shards)
+        use_async = self.pin_memory and tp.cuda.is_available() and is_cuda_target
+
+        # Fast path: transfer compact 1-byte FP8 uint8 payload over PCIe (4x less H2D bandwidth)
+        # and decode float8_e4m3fn -> target_dtype directly on GPU!
+        if is_cuda_target and all_fp8:
+            if len(self._ordered_shards) == 1:
+                shard_t, _ = self._ordered_shards[0]
+                idx_t = tp.from_numpy(np.ascontiguousarray(flat_rows, dtype=np.int64))
+                gathered_u8 = shard_t.index_select(0, idx_t)
+            else:
+                shard_ids = np.searchsorted(self._shard_ends, flat_rows, side="right")
+                gathered_u8 = tp.empty((n_rows, self.ple_head_dim), dtype=tp.uint8, device="cpu")
+                for s_val in np.unique(shard_ids):
+                    s_idx = int(s_val)
+                    pos_np = np.ascontiguousarray(np.nonzero(shard_ids == s_idx)[0], dtype=np.int64)
+                    local_np = np.ascontiguousarray(
+                        flat_rows[pos_np] - self._shard_starts[s_idx], dtype=np.int64
+                    )
+                    shard_t, _ = self._ordered_shards[s_idx]
+                    gathered_u8.index_copy_(
+                        0, tp.from_numpy(pos_np), shard_t.index_select(0, tp.from_numpy(local_np))
+                    )
+            if use_async and hasattr(gathered_u8, "pin_memory"):
+                gathered_u8 = gathered_u8.pin_memory()
+            gpu_u8 = gathered_u8.to(device=target_device, non_blocking=use_async)
+            gpu_f32 = tp.nan_to_num(gpu_u8.view(tp.float8_e4m3fn).to(tp.float32), nan=0.0)
+            scale = float(np.float32(self._weight_scale))
+            if scale != 1.0:
+                gpu_f32 = gpu_f32 * scale
+            return gpu_f32.to(dtype=target_dtype)
+
+        if len(self._ordered_shards) == 1:
+            shard_t, is_fp8 = self._ordered_shards[0]
+            idx_t = tp.from_numpy(np.ascontiguousarray(flat_rows, dtype=np.int64))
+            gathered_cpu = self._decode_cpu_piece(shard_t.index_select(0, idx_t), is_fp8)
+        else:
+            shard_ids = np.searchsorted(self._shard_ends, flat_rows, side="right")
+            # Accumulate gathered rows in float32 on CPU (handles mixed shard dtypes cleanly).
+            gathered_cpu = tp.empty((n_rows, self.ple_head_dim), dtype=tp.float32, device="cpu")
+            for s_val in np.unique(shard_ids):
+                s_idx = int(s_val)
+                pos_np = np.ascontiguousarray(np.nonzero(shard_ids == s_idx)[0], dtype=np.int64)
+                local_np = np.ascontiguousarray(
+                    flat_rows[pos_np] - self._shard_starts[s_idx], dtype=np.int64
+                )
+                shard_t, is_fp8 = self._ordered_shards[s_idx]
+                piece = self._decode_cpu_piece(
+                    shard_t.index_select(0, tp.from_numpy(local_np)), is_fp8
+                ).to(tp.float32)
+                gathered_cpu.index_copy_(0, tp.from_numpy(pos_np), piece)
+
+        if use_async and hasattr(gathered_cpu, "pin_memory"):
+            gathered_cpu = gathered_cpu.pin_memory()
+        return gathered_cpu.to(device=target_device, dtype=target_dtype, non_blocking=use_async)
+
+    def _load_from_state_dict(
+        self,
+        state_dict,
+        prefix,
+        local_metadata,
+        strict,
+        missing_keys,
+        unexpected_keys,
+        error_msgs,
+    ) -> None:
+        mult_k = f"{prefix}layer_multipliers"
+        off_k = f"{prefix}ngram_heads_offsets"
+        voc_k = f"{prefix}ngram_heads_vocab_sizes"
+        scale_k = f"{prefix}ngram_embedding.weight_scale"
+        full_w_k = f"{prefix}ngram_embedding.weight"
+        shard_prefix = f"{prefix}ngram_embedding.shard_"
+
+        shard_keys = [
+            k
+            for k in list(state_dict.keys())
+            if k.startswith(shard_prefix) and k.endswith(".weight")
+        ]
+
+        if self.cpu_offload:
+            mult_t = state_dict.pop(mult_k, None)
+            off_t = state_dict.pop(off_k, None)
+            voc_t = state_dict.pop(voc_k, None)
+            self.set_hash_metadata(
+                layer_multipliers=mult_t,
+                ngram_heads_offsets=off_t,
+                ngram_heads_vocab_sizes=voc_t,
+            )
+            scale_t = state_dict.pop(scale_k, None)
+            if scale_t is not None:
+                self.set_weight_scale(scale_t)
+            if shard_keys:
+                self._cpu_shards.clear()
+                for sk in sorted(shard_keys):
+                    s_idx = int(sk[len(shard_prefix) : -len(".weight")])
+                    self.set_cpu_shard(s_idx, state_dict.pop(sk))
+            elif full_w_k in state_dict:
+                self.set_cpu_shard(0, state_dict.pop(full_w_k), clear_existing=True)
+            return
+
+        # On-device Embedding mode: also support loading sharded/FP8 checkpoints into state_dict!
+        scale_t = state_dict.pop(scale_k, None)
+        scale_val = (
+            float(scale_t.to(device="cpu").float().reshape(-1)[0].item())
+            if scale_t is not None
+            else 1.0
+        )
+        if shard_keys and full_w_k not in state_dict:
+            pieces: list[tp.Tensor] = []
+            ordered_sk = sorted(
+                shard_keys,
+                key=lambda k: int(k[len(shard_prefix) : -len(".weight")]),
+            )
+            for sk in ordered_sk:
+                st = state_dict.pop(sk).to(device="cpu")
+                if "float8" in str(st.dtype).lower():
+                    st = tp.nan_to_num(st.to(tp.float32), nan=0.0) * float(np.float32(scale_val))
+                else:
+                    st = st.float()
+                pieces.append(st)
+            merged = tp.cat(pieces, dim=0)
+            assert self.ngram_embedding is not None
+            if tuple(merged.shape) != tuple(self.ngram_embedding.weight.shape):
+                dev = self.ngram_embedding.weight.device
+                dt = self.ngram_embedding.weight.dtype
+                self.ngram_embedding = nn.Embedding(
+                    int(merged.shape[0]),
+                    int(merged.shape[1]),
+                    device=dev,
+                    dtype=dt,
+                )
+                self.ngram_embedding.weight.requires_grad_(self.trainable_ple)
+                self.total_rows = int(merged.shape[0])
+            state_dict[full_w_k] = merged.to(
+                device=self.ngram_embedding.weight.device,
+                dtype=self.ngram_embedding.weight.dtype,
+            )
+        elif full_w_k in state_dict and self.ngram_embedding is not None:
+            fw = state_dict[full_w_k]
+            if "float8" in str(fw.dtype).lower():
+                fw = tp.nan_to_num(fw.to(device="cpu").to(tp.float32), nan=0.0) * float(
+                    np.float32(scale_val)
+                )
+                state_dict[full_w_k] = fw
+            if tuple(state_dict[full_w_k].shape) != tuple(self.ngram_embedding.weight.shape):
+                dev = self.ngram_embedding.weight.device
+                dt = self.ngram_embedding.weight.dtype
+                self.ngram_embedding = nn.Embedding(
+                    int(state_dict[full_w_k].shape[0]),
+                    int(state_dict[full_w_k].shape[1]),
+                    device=dev,
+                    dtype=dt,
+                )
+                self.ngram_embedding.weight.requires_grad_(self.trainable_ple)
+                self.total_rows = int(state_dict[full_w_k].shape[0])
+
+        super()._load_from_state_dict(
+            state_dict,
+            prefix,
+            local_metadata,
+            strict,
+            missing_keys,
+            unexpected_keys,
+            error_msgs,
+        )
+
+    def forward(self, input_ids: tp.Tensor, *, target_device: Any, target_dtype: Any) -> tp.Tensor:
+        batch, tokens = int(input_ids.shape[0]), int(input_ids.shape[1])
+        if tokens == 0:
+            return tp.zeros(
+                (batch, 0, self.ple_embed_dim), dtype=target_dtype, device=target_device
+            )
+        if self.cpu_offload:
+            mult = self._cpu_layer_multipliers
+            offsets = self._cpu_heads_offsets
+            vocab_sizes = self._cpu_heads_vocab_sizes
+        else:
+            mult = self.layer_multipliers.to(device="cpu").numpy()
+            offsets = self.ngram_heads_offsets.to(device="cpu").numpy()
+            vocab_sizes = self.ngram_heads_vocab_sizes.to(device="cpu").numpy()
+
+        rows = compute_ple_ngram_rows(
+            input_ids,
+            ngram_size=self.ngram_size,
+            heads_per_ngram=self.heads_per_ngram,
+            eos_token_id=self.eos_token_id,
+            layer_multipliers=mult,
+            ngram_heads_offsets=offsets,
+            ngram_heads_vocab_sizes=vocab_sizes,
+        )
+        if self.cpu_offload:
+            gathered = self._lookup_cpu_offloaded(
+                rows.reshape(-1),
+                target_device=target_device,
+                target_dtype=target_dtype,
+            )
+            return gathered.reshape(batch, tokens, self.ple_embed_dim)
+
+        assert self.ngram_embedding is not None
+        idx_t = tp.from_numpy(np.ascontiguousarray(rows, dtype=np.int64)).to(
+            device=self.ngram_embedding.weight.device, dtype=tp.long
+        )
+        emb = self.ngram_embedding(idx_t).reshape(batch, tokens, self.ple_embed_dim)
+        return emb.to(device=target_device, dtype=target_dtype)
+
+
+class Qwen4PerLayerLexicalEmbedding(Module):
+    """Qwen4 Per-Layer N-gram Lexical Embedding (PLE / Engram) block.
+
+    Matches ``MegaInfer`` ``ple_ngram`` forward math and parameter names:
+    ``key_proj``, ``value_proj``, ``norm_key``, ``norm_query``, ``norm_conv``,
+    ``conv1d`` (causal dilated depthwise 1D conv with dilation ``ngram_size``),
+    and ``ple_embedding``.
+    """
+
+    def __init__(
+        self,
+        config: Qwen4TextConfig,
+        layer_index: int,
+        *,
+        ple_cpu_offload: bool | None = None,
+        trainable_ple: bool = False,
+        ple_cpu_dtype: Any = None,
+        ple_pin_memory: bool = False,
+        device: Any = None,
+        dtype: Any = None,
+    ) -> None:
+        super().__init__()
+        self.layer_index = layer_index
+        self.hidden_size = config.hidden_size
+        self.hc_count = config.hc_count
+        self.hc_dim = config.hc_count * config.hidden_size
+        self.ple_embed_dim = config.ple_embed_dim
+        self.ngram_size = config.ngram_size
+        self.conv_kernel_size = max(1, config.ple_conv_kernel_size)
+        self.eps = config.rms_norm_eps
+
+        _, _, _, est_rows = _default_ple_hash_metadata(config, layer_index)
+        head_dim = config.ple_embed_dim // config.ple_num_heads
+        est_bytes = est_rows * head_dim * _elem_size_bytes(ple_cpu_dtype or dtype)
+        if trainable_ple:
+            if ple_cpu_offload is True:
+                raise Qwen4ConfigError(
+                    "ple_cpu_offload=True cannot be combined with trainable_ple=True"
+                )
+            resolved_offload = False
+        elif ple_cpu_offload is not None:
+            resolved_offload = bool(ple_cpu_offload)
+        else:
+            resolved_offload = est_bytes >= _PLE_AUTO_OFFLOAD_THRESHOLD_BYTES
+
+        self.ple_embedding = Qwen4PLEEmbedding(
+            config,
+            layer_index,
+            cpu_offload=resolved_offload,
+            trainable_ple=trainable_ple,
+            cpu_dtype=ple_cpu_dtype,
+            pin_memory=ple_pin_memory,
+            device=device,
+            dtype=dtype,
+        )
+        self.key_proj = Linear(
+            self.ple_embed_dim, self.hc_dim, bias=False, device=device, dtype=dtype
+        )
+        self.value_proj = Linear(
+            self.ple_embed_dim, self.hidden_size, bias=False, device=device, dtype=dtype
+        )
+        self.norm_key = _GroupedRMSNorm(
+            self.hc_count, self.hidden_size, self.eps, device=device, dtype=dtype
+        )
+        self.norm_query = _GroupedRMSNorm(
+            self.hc_count, self.hidden_size, self.eps, device=device, dtype=dtype
+        )
+        self.norm_conv = _GroupedRMSNorm(
+            self.hc_count, self.hidden_size, self.eps, device=device, dtype=dtype
+        )
+        self.conv1d = nn.Conv1d(
+            self.hc_dim,
+            self.hc_dim,
+            kernel_size=self.conv_kernel_size,
+            groups=self.hc_dim,
+            dilation=self.ngram_size,
+            bias=False,
+            device=device,
+            dtype=dtype,
+        )
+
+    @property
+    def cpu_offload(self) -> bool:
+        return self.ple_embedding.cpu_offload
+
+    def _grouped_rms_fp32(self, x_4d: tp.Tensor, norm_mod: _GroupedRMSNorm) -> tp.Tensor:
+        xf = x_4d.float()
+        inv_rms = tp.rsqrt(xf.square().mean(dim=-1, keepdim=True) + self.eps)
+        gain = (1.0 + norm_mod.weight.float()).reshape(1, 1, self.hc_count, self.hidden_size)
+        return xf * inv_rms * gain
+
+    def forward(self, input_ids: tp.Tensor, streams: tp.Tensor) -> tp.Tensor:
+        batch, tokens = int(input_ids.shape[0]), int(input_ids.shape[1])
+        emb = self.ple_embedding(
+            input_ids,
+            target_device=streams.device,
+            target_dtype=streams.dtype,
+        )
+        key = self.key_proj(emb).reshape(batch, tokens, self.hc_count, self.hidden_size)
+        val = self.value_proj(emb)
+        streams_4d = streams.reshape(batch, tokens, self.hc_count, self.hidden_size)
+
+        key_n = self._grouped_rms_fp32(key, self.norm_key)
+        qry_n = self._grouped_rms_fp32(streams_4d, self.norm_query)
+        s_dot = (key_n * qry_n).sum(dim=-1, keepdim=True) * (
+            1.0 / math.sqrt(float(self.hidden_size))
+        )
+        mag = tp.sqrt(tp.clamp(s_dot.abs(), min=1e-6))
+        gate = tp.sigmoid(tp.sign(s_dot) * mag)
+        gated = (val.float().unsqueeze(-2) * gate).to(streams.dtype)
+
+        normed_c = self._grouped_rms_fp32(gated, self.norm_conv).reshape(batch, tokens, self.hc_dim)
+        dil = self.ngram_size
+        conv_k = self.conv_kernel_size
+        hist_len = (conv_k - 1) * dil
+        if hist_len > 0:
+            pad = tp.zeros(
+                (batch, hist_len, self.hc_dim),
+                dtype=tp.float32,
+                device=streams.device,
+            )
+            padded = tp.cat((pad, normed_c), dim=1)
+        else:
+            padded = normed_c
+
+        w_conv = self.conv1d.weight.reshape(self.hc_dim, conv_k).float()
+        acc: tp.Tensor | None = None
+        for k_i in range(conv_k):
+            tap_start = hist_len - (conv_k - 1 - k_i) * dil
+            shifted = padded[:, tap_start : tap_start + tokens, :]
+            term = shifted * w_conv[:, k_i].reshape(1, 1, self.hc_dim)
+            acc = term if acc is None else (acc + term)
+        assert acc is not None
+        conv_out = (
+            F.silu(acc).to(streams.dtype).reshape(batch, tokens, self.hc_count, self.hidden_size)
+        )
+        out_4d = streams_4d + gated + conv_out
+        return out_4d.reshape(streams.shape)
+
+
 # -- decoder ---------------------------------------------------------------
 class Qwen4DecoderLayer(Module):
     def __init__(
@@ -679,11 +1466,29 @@ class Qwen4DecoderLayer(Module):
         layer_index: int,
         *,
         packed_moe: bool = False,
+        enable_ple: bool = True,
+        ple_cpu_offload: bool | None = None,
+        trainable_ple: bool = False,
+        ple_cpu_dtype: Any = None,
+        ple_pin_memory: bool = False,
         device=None,
         dtype=None,
     ) -> None:
         super().__init__()
         self.layer_index = layer_index
+        if enable_ple and config.has_lexical_embedding(layer_index) and config.ple_embed_dim > 0:
+            self.ple: Qwen4PerLayerLexicalEmbedding | None = Qwen4PerLayerLexicalEmbedding(
+                config,
+                layer_index,
+                ple_cpu_offload=ple_cpu_offload,
+                trainable_ple=trainable_ple,
+                ple_cpu_dtype=ple_cpu_dtype,
+                ple_pin_memory=ple_pin_memory,
+                device=device,
+                dtype=dtype,
+            )
+        else:
+            self.ple = None
         self.attention_mixer = GatedResidualMixer(
             config.hidden_size,
             config.hc_count,
@@ -720,7 +1525,11 @@ class Qwen4DecoderLayer(Module):
             dtype=dtype,
         )
 
-    def forward(self, streams, positions):
+    def forward(self, streams, positions, input_ids=None):
+        if self.ple is not None:
+            if input_ids is None:
+                raise ValueError("Qwen4DecoderLayer with PLE enabled requires input_ids")
+            streams = self.ple(input_ids, streams)
         block_input, inject = self.attention_mixer.read(streams)
         attended = (
             self.attn(block_input, positions) if self.sparse_attention else self.attn(block_input)
@@ -730,23 +1539,60 @@ class Qwen4DecoderLayer(Module):
         return self.mlp_mixer.write(streams, inject, self.moe(block_input))
 
 
+def _default_qwen4_mtp_intermediate_size(config: Qwen4TextConfig) -> int:
+    for key in ("mtp_intermediate_size", "intermediate_size"):
+        val = int(config.extra.get(key, 0) or 0)
+        if val > 0:
+            return val
+    if config.shared_expert_intermediate_size > 0:
+        return config.shared_expert_intermediate_size
+    if config.moe_intermediate_size > 0:
+        return config.moe_intermediate_size
+    return 4 * config.hidden_size
+
+
 class Qwen4ForCausalLM(Module):
-    """Training forward of a Qwen4 text decoder."""
+    """Training forward of a Qwen4 text decoder with PLE and optional MTP heads."""
 
     def __init__(
         self,
         config: Qwen4TextConfig,
         *,
         packed_moe: bool = False,
+        enable_ple: bool = True,
+        ple_cpu_offload: bool | None = None,
+        trainable_ple: bool = False,
+        ple_cpu_dtype: Any = None,
+        ple_pin_memory: bool = False,
+        enable_mtp: bool = True,
+        num_mtp_heads: int | None = None,
+        mtp_intermediate_size: int | None = None,
+        mtp_qk_norm: bool = False,
+        mtp_draft_vocab_size: int | None = None,
+        return_mtp: bool = False,
+        return_hidden: bool = False,
         device=None,
         dtype=None,
     ) -> None:
         super().__init__()
         self.config = config
+        self.return_mtp = bool(return_mtp)
+        self.return_hidden = bool(return_hidden)
         self.embed = nn.Embedding(config.vocab_size, config.hidden_size, device=device, dtype=dtype)
         self.layers = ModuleList(
             [
-                Qwen4DecoderLayer(config, index, packed_moe=packed_moe, device=device, dtype=dtype)
+                Qwen4DecoderLayer(
+                    config,
+                    index,
+                    packed_moe=packed_moe,
+                    enable_ple=enable_ple,
+                    ple_cpu_offload=ple_cpu_offload,
+                    trainable_ple=trainable_ple,
+                    ple_cpu_dtype=ple_cpu_dtype,
+                    ple_pin_memory=ple_pin_memory,
+                    device=device,
+                    dtype=dtype,
+                )
                 for index in range(config.num_hidden_layers)
             ]
         )
@@ -762,8 +1608,194 @@ class Qwen4ForCausalLM(Module):
         self.head = Linear(
             config.hidden_size, config.vocab_size, bias=False, device=device, dtype=dtype
         )
+        if config.tie_word_embeddings:
+            self.head.weight = self.embed.weight
 
-    def forward(self, input_ids):
+        resolved_mtp_heads = (
+            int(num_mtp_heads)
+            if num_mtp_heads is not None
+            else (config.effective_mtp_layers if enable_mtp else 0)
+        )
+        if enable_mtp and resolved_mtp_heads > 0:
+            inter = mtp_intermediate_size or _default_qwen4_mtp_intermediate_size(config)
+            self.mtp: MultiTokenPredictionHead | None = MultiTokenPredictionHead(
+                hidden_size=config.hidden_size,
+                intermediate_size=inter,
+                num_attention_heads=config.num_attention_heads,
+                num_key_value_heads=config.num_key_value_heads,
+                head_dim=config.head_dim,
+                num_mtp_heads=resolved_mtp_heads,
+                rms_norm_eps=config.rms_norm_eps,
+                rope_theta=config.rope_theta,
+                partial_rotary_factor=config.partial_rotary_factor,
+                qk_norm=mtp_qk_norm,
+                qkv_bias=config.attention_bias,
+                o_proj_bias=config.attention_bias,
+                offset_rms_norm=True,
+                draft_vocab_size=mtp_draft_vocab_size,
+                device=device,
+                dtype=dtype,
+            )
+        else:
+            self.mtp = None
+
+    def load_ple_weights(
+        self,
+        source: str | Path | Mapping[str, tp.Tensor],
+        *,
+        cpu_dtype: Any = None,
+        pin_memory: bool | None = None,
+    ) -> dict[str, int]:
+        """Stream PLE CPU n-gram shards and GPU projection weights from safetensors or a dict."""
+        resolved_cpu_dt = _resolve_ple_cpu_dtype(cpu_dtype)
+        for layer in self.layers:
+            if layer.ple is not None:
+                if resolved_cpu_dt is not None:
+                    layer.ple.ple_embedding.cpu_dtype = resolved_cpu_dt
+                if pin_memory is not None:
+                    layer.ple.ple_embedding.pin_memory = bool(pin_memory)
+
+        if isinstance(source, Mapping):
+            shard_iter = [source]
+        else:
+            root = Path(source)
+            shards = (
+                [root]
+                if root.is_file()
+                else sorted(
+                    p
+                    for p in root.glob("*.safetensors")
+                    if p.name != "mtp.safetensors" and not p.name.startswith("adapter_")
+                )
+            )
+            if not shards:
+                raise Qwen4ConfigError(f"no safetensors files found in {root}")
+            shard_iter = [tp.load(str(s), map_location="cpu", mmap=True) for s in shards]
+
+        cleared_layers: set[int] = set()
+        loaded_proj = 0
+        loaded_table_tensors = 0
+
+        for data in shard_iter:
+            for raw_name, tensor in data.items():
+                name = raw_name
+                for pfx in _PLE_STRIP_PREFIXES:
+                    if name.startswith(pfx):
+                        name = name[len(pfx) :]
+                        break
+                if not name.startswith("layers.") or ".ple." not in name:
+                    continue
+                after_layers = name[len("layers.") :]
+                idx_str, ple_tail = after_layers.split(".", 1)
+                if not idx_str.isdigit() or not ple_tail.startswith("ple."):
+                    continue
+                li = int(idx_str)
+                if li >= len(self.layers) or self.layers[li].ple is None:
+                    continue
+                ple_mod = self.layers[li].ple
+                assert ple_mod is not None
+                sub_key = ple_tail[len("ple.") :]
+
+                if sub_key.startswith("ple_embedding."):
+                    emb_mod = ple_mod.ple_embedding
+                    ekey = sub_key[len("ple_embedding.") :]
+                    if ekey == "layer_multipliers":
+                        emb_mod.set_hash_metadata(layer_multipliers=tensor)
+                        loaded_table_tensors += 1
+                    elif ekey == "ngram_heads_offsets":
+                        emb_mod.set_hash_metadata(ngram_heads_offsets=tensor)
+                        loaded_table_tensors += 1
+                    elif ekey == "ngram_heads_vocab_sizes":
+                        emb_mod.set_hash_metadata(ngram_heads_vocab_sizes=tensor)
+                        loaded_table_tensors += 1
+                    elif ekey == "ngram_embedding.weight_scale":
+                        emb_mod.set_weight_scale(tensor)
+                        loaded_table_tensors += 1
+                    elif (
+                        ekey.startswith("ngram_embedding.shard_")
+                        and ekey.endswith(".weight")
+                        and emb_mod.cpu_offload
+                    ):
+                        s_idx = int(ekey[len("ngram_embedding.shard_") : -len(".weight")])
+                        clear = li not in cleared_layers
+                        cleared_layers.add(li)
+                        emb_mod.set_cpu_shard(s_idx, tensor, clear_existing=clear)
+                        loaded_table_tensors += 1
+                    elif ekey == "ngram_embedding.weight":
+                        if emb_mod.cpu_offload:
+                            cleared_layers.add(li)
+                            emb_mod.set_cpu_shard(0, tensor, clear_existing=True)
+                        else:
+                            assert emb_mod.ngram_embedding is not None
+                            dev = emb_mod.ngram_embedding.weight.device
+                            dt = emb_mod.ngram_embedding.weight.dtype
+                            if tuple(tensor.shape) != tuple(emb_mod.ngram_embedding.weight.shape):
+                                emb_mod.ngram_embedding = nn.Embedding(
+                                    int(tensor.shape[0]),
+                                    int(tensor.shape[1]),
+                                    device=dev,
+                                    dtype=dt,
+                                )
+                                emb_mod.ngram_embedding.weight.requires_grad_(emb_mod.trainable_ple)
+                                emb_mod.total_rows = int(tensor.shape[0])
+                            with tp.no_grad():
+                                emb_mod.ngram_embedding.weight.copy_(
+                                    tensor.to(device=dev, dtype=dt)
+                                )
+                        loaded_table_tensors += 1
+                else:
+                    params = dict(ple_mod.named_parameters())
+                    dst = params.get(sub_key)
+                    if dst is not None:
+                        if tuple(dst.shape) != tuple(tensor.shape):
+                            raise Qwen4ConfigError(
+                                f"PLE shape mismatch for {raw_name}: expected {tuple(dst.shape)}, "
+                                f"got {tuple(tensor.shape)}"
+                            )
+                        with tp.no_grad():
+                            dst.copy_(tensor.to(device=dst.device, dtype=dst.dtype))
+                        loaded_proj += 1
+
+        return {"loaded_projections": loaded_proj, "loaded_table_tensors": loaded_table_tensors}
+
+    def load_mtp_weights(
+        self,
+        source: str | Path | Mapping[str, tp.Tensor],
+        *,
+        mtp_model_path: str | Path | None = None,
+    ) -> dict[str, int]:
+        """Load or attach MTP head weights from ``mtp.safetensors`` or main shards."""
+        if self.mtp is None:
+            if isinstance(source, Mapping):
+                raise Qwen4ConfigError(
+                    "instantiate Qwen4ForCausalLM with num_mtp_heads >= 1 before loading MTP dict"
+                )
+            self.mtp, report = MultiTokenPredictionHead.from_checkpoint(
+                source,
+                hidden_size=self.config.hidden_size,
+                num_attention_heads=self.config.num_attention_heads,
+                num_key_value_heads=self.config.num_key_value_heads,
+                head_dim=self.config.head_dim,
+                num_main_layers=self.config.num_hidden_layers,
+                num_mtp_heads=max(1, self.config.effective_mtp_layers),
+                rms_norm_eps=self.config.rms_norm_eps,
+                rope_theta=self.config.rope_theta,
+                partial_rotary_factor=self.config.partial_rotary_factor,
+                offset_rms_norm=True,
+                mtp_model_path=mtp_model_path,
+                device=self.head.weight.device,
+                dtype=self.head.weight.dtype,
+            )
+            return report
+        return load_mtp_weights(
+            self.mtp,
+            source,
+            num_main_layers=self.config.num_hidden_layers,
+            mtp_model_path=mtp_model_path,
+        )
+
+    def forward_trunk(self, input_ids: tp.Tensor) -> tp.Tensor:
+        """Run embedding, decoder stack (including PLE), and stream contraction -> ``[B, T, H]``."""
         batch, tokens = input_ids.shape
         hidden = self.embed(input_ids)
         streams = hidden.unsqueeze(-2).expand(
@@ -772,6 +1804,55 @@ class Qwen4ForCausalLM(Module):
         streams = streams.reshape(batch, tokens, -1)
         positions = tp.arange(0, tokens, device=input_ids.device)
         for layer in self.layers:
-            streams = layer(streams, positions)
+            streams = layer(streams, positions, input_ids)
         contracted, _ = self.mixer.read(streams)
-        return self.head(contracted)
+        return contracted
+
+    def forward(
+        self,
+        input_ids: tp.Tensor,
+        *,
+        attention_mask: tp.Tensor | None = None,
+        return_mtp: bool | None = None,
+        return_hidden: bool | None = None,
+    ) -> tp.Tensor | MTPOutput:
+        if hasattr(input_ids, "input_ids"):
+            batch_obj = input_ids
+            input_ids = batch_obj.input_ids
+            if attention_mask is None:
+                attention_mask = getattr(batch_obj, "attention_mask", None)
+
+        use_mtp = self.return_mtp if return_mtp is None else bool(return_mtp)
+        use_hidden = self.return_hidden if return_hidden is None else bool(return_hidden)
+        contracted = self.forward_trunk(input_ids)
+
+        if not use_mtp:
+            return contracted if use_hidden else self.head(contracted)
+        if self.mtp is None:
+            raise Qwen4ConfigError(
+                "return_mtp=True requires Qwen4ForCausalLM with num_mtp_heads >= 1"
+            )
+
+        mtp_hidden = self.mtp(
+            input_ids,
+            contracted,
+            embed_tokens=self.embed,
+            attention_mask=attention_mask,
+        )
+        if use_hidden and self.mtp.draft_lm_head is None:
+            return MTPOutput(
+                main=contracted,
+                mtp_hidden=mtp_hidden,
+                mtp_logits=None,
+                is_hidden=True,
+            )
+        mtp_logits = tuple(
+            self.mtp.compute_logits(h_k, head_weight=self.head.weight) for h_k in mtp_hidden
+        )
+        main_out = contracted if use_hidden else self.head(contracted)
+        return MTPOutput(
+            main=main_out,
+            mtp_hidden=mtp_hidden,
+            mtp_logits=mtp_logits,
+            is_hidden=use_hidden,
+        )

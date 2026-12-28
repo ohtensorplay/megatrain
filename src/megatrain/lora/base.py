@@ -100,12 +100,20 @@ class LoRALinear(nn.Module):
 class LoRAState:
     config: LoraConfig
     layers: dict[str, LoRALinear] = field(default_factory=dict)
+    packed_moes: dict[str, Any] = field(default_factory=dict)
 
     @property
     def parameter_count(self) -> int:
-        return sum(
+        layer_cnt = sum(
             int(layer.lora_A.numel()) + int(layer.lora_B.numel()) for layer in self.layers.values()
         )
+        moe_cnt = sum(
+            int(p.numel())
+            for moe in self.packed_moes.values()
+            for grp in moe.packed_adapter_param_groups()
+            for p in grp
+        )
+        return layer_cnt + moe_cnt
 
     def state_dict(self) -> dict[str, Any]:
         """PEFT-style names: ``<path>.lora_A.default.weight``."""
@@ -113,6 +121,8 @@ class LoRAState:
         for name, layer in self.layers.items():
             out[f"{name}.lora_A.default.weight"] = layer.lora_A.data
             out[f"{name}.lora_B.default.weight"] = layer.lora_B.data
+        for prefix, moe in self.packed_moes.items():
+            out.update(moe.export_packed_adapter_state(prefix))
         return out
 
     def export(self, directory: str | Path) -> None:
