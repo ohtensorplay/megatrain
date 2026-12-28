@@ -209,10 +209,10 @@ def dequantize_nf4(
     packed = state["packed"].reshape(rows, n_blocks, block // 2)
     # Unpack the two nibbles as uint8 *before* widening to long: stacking the
     # small uint8 tensors is ~2x cheaper than stacking two fp32 gather results.
-    codes = tp.stack(((packed >> 4), (packed & 15)), dim=-1).reshape(rows, columns).long()
+    codes = tp.stack(((packed >> 4), (packed & 15)), dim=-1).reshape(rows, n_blocks, block).long()
     cb = codebook if codebook is not None else QLoRAConfig.codebook(work_dtype, device)
-    values = tp.take(cb, codes)
-    dense = (values.reshape(rows, n_blocks, block) * absmax.unsqueeze(-1)).reshape(rows, columns)
+    values = tp.nn.functional.embedding(codes, cb.unsqueeze(-1)).squeeze(-1)
+    dense = (values * absmax.unsqueeze(-1)).reshape(rows, columns)
     return dense if dtype is None or dense.dtype == dtype else dense.to(dtype)
 
 

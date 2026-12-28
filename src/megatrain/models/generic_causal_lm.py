@@ -110,6 +110,101 @@ def _causal_mask(length: int, dtype: Any, device: Any) -> Any:
     return mask
 
 
+def _nf4_absmax(base: Any, raw_base: Any) -> tp.Tensor:
+    rows = raw_base.out_features
+    n_blocks = raw_base.in_features // raw_base.block_size
+    if raw_base.double_quant:
+        sb = raw_base.scaler_block_size
+        n_sb = n_blocks // sb
+        scales = base.nf4_scalers.to(tp.float32).reshape(
+            rows, n_sb, sb
+        ) / base.nf4_factor.unsqueeze(-1)
+        return (scales.reshape(rows, n_blocks) + base.nf4_mean).clamp(min=1.0e-8)
+    return base.nf4_scalers.to(tp.float32).clamp(min=1.0e-8)
+
+
+def _unwrap_module_proxy(mod: Any) -> Any:
+    while hasattr(mod, "_child") and isinstance(getattr(mod, "_child", None), nn.Module):
+        mod = mod._child
+    return mod
+
+
+def _fused_multi_linear(
+    x: tp.Tensor,
+    projs: tuple[nn.Module, ...],
+) -> tuple[tp.Tensor, ...] | None:
+    """Horizontally fuse sibling linear / LoRA(Linear|NF4Linear) projections on shared ``x``."""
+    from ..lora.base import LoRALinear
+    from ..lora.qlora import NF4Linear, _is_tracing_or_compiling
+
+    raw_projs = tuple(_unwrap_module_proxy(p) for p in projs)
+
+    if all(type(rp) is nn.Linear and rp.bias is None for rp in raw_projs):
+        w_cat = tp.cat([p.weight for p in projs], dim=0)
+        sizes = [int(rp.weight.shape[0]) for rp in raw_projs]
+        return tuple(F.linear(x, w_cat).split(sizes, dim=-1))
+
+    if not all(isinstance(rp, LoRALinear) and rp.dropout is None for rp in raw_projs):
+        return None
+    raw_bases = [_unwrap_module_proxy(rp.base) for rp in raw_projs]
+    if not all(rb.bias is None for rb in raw_bases):
+        return None
+    scaling0 = raw_projs[0].scaling
+    if not all(rp.scaling == scaling0 for rp in raw_projs):
+        return None
+
+    bases = [p.base for p in projs]
+    sizes = [int(rp.lora_B.shape[0]) for rp in raw_projs]
+    ranks = [int(rp.lora_A.shape[0]) for rp in raw_projs]
+
+    if all(type(rb) is nn.Linear for rb in raw_bases):
+        w_cat = tp.cat([b.weight for b in bases], dim=0)
+        base_outs = F.linear(x, w_cat).split(sizes, dim=-1)
+    elif (
+        _is_tracing_or_compiling(x)
+        and all(isinstance(rb, NF4Linear) for rb in raw_bases)
+        and all(
+            rb.in_features == raw_bases[0].in_features and rb.block_size == raw_bases[0].block_size
+            for rb in raw_bases
+        )
+    ):
+        cols = raw_bases[0].in_features
+        block = raw_bases[0].block_size
+        n_blocks = cols // block
+        total_rows = sum(sizes)
+        packed = tp.cat([b.nf4_packed for b in bases], dim=0).reshape(
+            total_rows, n_blocks, block // 2
+        )
+        codes = (
+            tp.stack(((packed >> 4), (packed & 15)), dim=-1)
+            .reshape(total_rows, n_blocks, block)
+            .long()
+        )
+        absmax = tp.cat([_nf4_absmax(b, rb) for b, rb in zip(bases, raw_bases, strict=True)], dim=0)
+        values = F.embedding(codes, bases[0].nf4_codebook.unsqueeze(-1)).squeeze(-1)
+        w_cat = (values * absmax.unsqueeze(-1)).reshape(total_rows, cols)
+        if w_cat.dtype != x.dtype:
+            w_cat = w_cat.to(x.dtype)
+        base_outs = F.linear(x, w_cat).split(sizes, dim=-1)
+    else:
+        return None
+
+    src = x if x.dtype == raw_projs[0].lora_A.dtype else x.to(raw_projs[0].lora_A.dtype)
+    a_cat = tp.cat([p.lora_A for p in projs], dim=0)
+    lr_splits = (F.linear(src, a_cat) * scaling0).split(ranks, dim=-1)
+
+    if len(set(sizes)) == 1 and len(set(ranks)) == 1:
+        lead = tuple(x.shape[:-1])
+        lr_stack = tp.stack([lr.reshape(-1, ranks[0]) for lr in lr_splits], dim=0)
+        b_stack = tp.stack([p.lora_B.t() for p in projs], dim=0)
+        if b_stack.dtype != lr_stack.dtype:
+            b_stack = b_stack.to(lr_stack.dtype)
+        deltas = tp.bmm(lr_stack, b_stack)
+        return tuple(base_outs[i] + deltas[i].reshape(*lead, sizes[0]) for i in range(len(projs)))
+
+    return tuple(base_outs[i] + F.linear(lr_splits[i], projs[i].lora_B) for i in range(len(projs)))
+
+
 class GenericTrainingAttention(nn.Module):
     def __init__(
         self,
@@ -199,14 +294,20 @@ class GenericTrainingAttention(nn.Module):
         self,
         hidden: tp.Tensor,
         rotary: RotaryCache,
-        position_ids: tp.Tensor,
-        attention_mask: tp.Tensor,
+        position_ids: tp.Tensor | None,
+        attention_mask: tp.Tensor | None,
         *,
         past_key_value: tuple[tp.Tensor, tp.Tensor] | None = None,
         use_cache: bool = False,
     ) -> tp.Tensor | tuple[tp.Tensor, tuple[tp.Tensor, tp.Tensor]]:
         batch, length, _ = hidden.shape
-        q_raw = self.q_proj(hidden)
+        fused_qkv = _fused_multi_linear(hidden, (self.q_proj, self.k_proj, self.v_proj))
+        if fused_qkv is not None:
+            q_raw, k_raw, v_raw = fused_qkv
+        else:
+            q_raw = self.q_proj(hidden)
+            k_raw = self.k_proj(hidden)
+            v_raw = self.v_proj(hidden)
         attn_gate = None
         if self.attn_output_gate:
             q_pair = q_raw.reshape(batch, length, self.num_heads, 2, self.head_dim)
@@ -214,12 +315,8 @@ class GenericTrainingAttention(nn.Module):
             attn_gate = q_pair[:, :, :, 1, :].reshape(batch, length, self.num_heads * self.head_dim)
         else:
             q = q_raw.reshape(batch, length, self.num_heads, self.head_dim)
-        k = self.k_proj(hidden).reshape(batch, length, self.num_kv_heads, self.head_dim)
-        v = (
-            self.v_proj(hidden)
-            .reshape(batch, length, self.num_kv_heads, self.head_dim)
-            .transpose(1, 2)
-        )
+        k = k_raw.reshape(batch, length, self.num_kv_heads, self.head_dim)
+        v = v_raw.reshape(batch, length, self.num_kv_heads, self.head_dim).transpose(1, 2)
         if self.q_norm is not None:
             q = self.q_norm(q)
         if self.k_norm is not None:
@@ -227,8 +324,24 @@ class GenericTrainingAttention(nn.Module):
         q = q.transpose(1, 2)
         k = k.transpose(1, 2)
         if self.use_rope:
-            q = rotary.apply(q, position_ids)
-            k = rotary.apply(k, position_ids)
+            start_pos = (
+                (int(past_key_value[0].shape[2]) if past_key_value is not None else 0)
+                if position_ids is None
+                else None
+            )
+            if hasattr(rotary, "apply_qk"):
+                q, k = rotary.apply_qk(q, k, position_ids, start_pos=start_pos)
+            else:
+                if position_ids is None:
+                    assert start_pos is not None
+                    position_ids = tp.broadcast_to(
+                        tp.arange(
+                            start_pos, start_pos + length, dtype=tp.long, device=hidden.device
+                        ).reshape(1, -1),
+                        (batch, length),
+                    )
+                q = rotary.apply(q, position_ids)
+                k = rotary.apply(k, position_ids)
             if self.qk_l2_norm:
                 q = (
                     q.float() * tp.rsqrt(q.float().square().mean(dim=-1, keepdim=True) + self.eps)
@@ -288,14 +401,14 @@ class GenericTrainingAttention(nn.Module):
                 )
             elif use_cache and past_key_value is not None and length == 1:
                 sdpa_kwargs: dict[str, Any] = {"is_causal": False, "enable_gqa": True}
-                if not getattr(self, "_unpadded_fast_path", False):
+                if attention_mask is not None and not getattr(self, "_unpadded_fast_path", False):
                     sdpa_kwargs["attn_mask"] = (
                         (1.0 - attention_mask.to(hidden.dtype)) * -1e4
                     ).reshape(batch, 1, 1, kv_length)
                 if self.attention_multiplier:
                     sdpa_kwargs["scale"] = self.attention_multiplier
                 attended = F.scaled_dot_product_attention(q, k, v, **sdpa_kwargs)
-            elif getattr(self, "_unpadded_fast_path", False):
+            elif attention_mask is None or getattr(self, "_unpadded_fast_path", False):
                 sdpa_kwargs = {"is_causal": True, "enable_gqa": True}
                 if self.attention_multiplier:
                     sdpa_kwargs["scale"] = self.attention_multiplier
@@ -486,8 +599,12 @@ class GenericTrainingMLP(nn.Module):
         )
 
     def forward(self, x: tp.Tensor) -> tp.Tensor:
-        gate = self.gate_proj(x)
-        up = self.up_proj(x)
+        fused_gu = _fused_multi_linear(x, (self.gate_proj, self.up_proj))
+        if fused_gu is not None:
+            gate, up = fused_gu
+        else:
+            gate = self.gate_proj(x)
+            up = self.up_proj(x)
         if self.swiglu_limit > 0.0:
             gate = tp.clamp(gate, max=self.swiglu_limit)
             up = tp.clamp(up, min=-self.swiglu_limit, max=self.swiglu_limit)
@@ -2686,11 +2803,30 @@ class GenericCausalLMForTraining(nn.Module):
                 if (placement is not None and input_ids.device != in_dev)
                 else input_ids
             )
+            use_mtp = self.return_mtp if return_mtp is None else bool(return_mtp)
+            needs_mask = (
+                raw_mask is not None
+                or placement is not None
+                or use_mtp
+                or self.gradient_checkpointing
+                or any(
+                    layer.self_attn is not None
+                    and (
+                        getattr(layer.self_attn, "sinks", None) is not None
+                        or getattr(layer.self_attn, "sliding_window", 0) > 0
+                    )
+                    for layer in self.layers
+                )
+            )
             if raw_mask is None:
-                mask = tp.ones(
-                    (int(ids_in.shape[0]), past_len + seq_len),
-                    dtype=tp.long,
-                    device=ids_in.device,
+                mask = (
+                    tp.ones(
+                        (int(ids_in.shape[0]), past_len + seq_len),
+                        dtype=tp.long,
+                        device=ids_in.device,
+                    )
+                    if needs_mask
+                    else None
                 )
             else:
                 mask = (
@@ -2698,7 +2834,19 @@ class GenericCausalLMForTraining(nn.Module):
                     if raw_mask.device != ids_in.device
                     else raw_mask
                 )
-            if position_ids is None:
+            can_slice_rope = (
+                position_ids is None
+                and placement is None
+                and not self.gradient_checkpointing
+                and not self.config.attn_temperature_tuning
+                and all(
+                    layer.self_attn is None or isinstance(layer.self_attn, GenericTrainingAttention)
+                    for layer in self.layers
+                )
+            )
+            if can_slice_rope:
+                pos_in = None
+            elif position_ids is None:
                 pos_in = tp.broadcast_to(
                     tp.arange(
                         past_len, past_len + seq_len, dtype=tp.long, device=ids_in.device
@@ -2711,7 +2859,10 @@ class GenericCausalLMForTraining(nn.Module):
                     if position_ids.device != ids_in.device
                     else position_ids
                 )
-            with StagePlacement.device_context(in_dev):
+            if placement is not None:
+                with StagePlacement.device_context(in_dev):
+                    hidden = self.embed_tokens(ids_in) * self.config.embedding_multiplier
+            else:
                 hidden = self.embed_tokens(ids_in) * self.config.embedding_multiplier
 
         if placement is not None:
@@ -2765,35 +2916,54 @@ class GenericCausalLMForTraining(nn.Module):
                     layer.self_attn._unpadded_fast_path = is_unpadded
                 if getattr(layer, "linear_attn", None) is not None:
                     layer.linear_attn._unpadded_fast_path = is_unpadded
-                layer_ctx = (
-                    StagePlacement.device_context(layer_dev)
-                    if placement is not None
-                    else StagePlacement.device_context(self.device)
-                )
-                with layer_ctx:
-                    if use_cache:
-                        pkv = past_key_values[layer_idx] if past_key_values else None
-                        hidden, present = layer(
-                            hidden,
-                            cur_rot,
-                            cur_pos,
-                            cur_mask,
-                            past_key_value=pkv,
-                            use_cache=True,
-                        )
-                        if loop_idx == num_loops - 1:
-                            next_cache.append(present)
-                    elif use_ckpt and ckpt_fn is not None and (layer_idx % ckpt_stride == 0):
-                        hidden = ckpt_fn(
-                            layer,
-                            hidden,
-                            cur_rot,
-                            cur_pos,
-                            cur_mask,
-                            use_reentrant=ckpt_reentrant,
-                        )
-                    else:
-                        hidden = layer(hidden, cur_rot, cur_pos, cur_mask)
+                if placement is not None:
+                    with StagePlacement.device_context(layer_dev):
+                        if use_cache:
+                            pkv = past_key_values[layer_idx] if past_key_values else None
+                            hidden, present = layer(
+                                hidden,
+                                cur_rot,
+                                cur_pos,
+                                cur_mask,
+                                past_key_value=pkv,
+                                use_cache=True,
+                            )
+                            if loop_idx == num_loops - 1:
+                                next_cache.append(present)
+                        elif use_ckpt and ckpt_fn is not None and (layer_idx % ckpt_stride == 0):
+                            hidden = ckpt_fn(
+                                layer,
+                                hidden,
+                                cur_rot,
+                                cur_pos,
+                                cur_mask,
+                                use_reentrant=ckpt_reentrant,
+                            )
+                        else:
+                            hidden = layer(hidden, cur_rot, cur_pos, cur_mask)
+                elif use_cache:
+                    pkv = past_key_values[layer_idx] if past_key_values else None
+                    hidden, present = layer(
+                        hidden,
+                        cur_rot,
+                        cur_pos,
+                        cur_mask,
+                        past_key_value=pkv,
+                        use_cache=True,
+                    )
+                    if loop_idx == num_loops - 1:
+                        next_cache.append(present)
+                elif use_ckpt and ckpt_fn is not None and (layer_idx % ckpt_stride == 0):
+                    hidden = ckpt_fn(
+                        layer,
+                        hidden,
+                        cur_rot,
+                        cur_pos,
+                        cur_mask,
+                        use_reentrant=ckpt_reentrant,
+                    )
+                else:
+                    hidden = layer(hidden, cur_rot, cur_pos, cur_mask)
             if loop_idx + 1 < num_loops and not self.config.skip_loop_final_norm:
                 if placement is not None and hidden.device != out_dev:
                     hidden = StagePlacement.transfer(hidden, out_dev)

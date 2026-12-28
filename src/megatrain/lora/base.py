@@ -91,9 +91,10 @@ class LoRALinear(nn.Module):
     def forward(self, x: Any) -> Any:
         result = self.base(x)
         source = self.dropout(x) if self.dropout is not None else x
-        source = source.to(self.lora_A.dtype)
-        delta = F.linear(F.linear(source, self.lora_A), self.lora_B)
-        return result + delta * self.scaling
+        if source.dtype != self.lora_A.dtype:
+            source = source.to(self.lora_A.dtype)
+        low_rank = F.linear(source, self.lora_A) * self.scaling
+        return result + F.linear(low_rank, self.lora_B)
 
 
 @dataclass(slots=True)
