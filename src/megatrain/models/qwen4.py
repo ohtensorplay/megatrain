@@ -321,7 +321,7 @@ class OffsetRMSNorm(Module):
 
     def forward(self, x):
         xf = x.float()
-        scale = 1.0 / (xf.square().mean(dim=-1, keepdim=True) + self.eps).sqrt()
+        scale = tp.rsqrt(xf.square().mean(dim=-1, keepdim=True) + self.eps)
         gain = (1.0 + self.weight.float()).to(x.dtype)
         return (xf * scale).to(x.dtype) * gain
 
@@ -340,7 +340,7 @@ class _GroupedRMSNorm(Module):
         streams, width = self.streams, self.width
         parts = x.reshape(*x.shape[:-1], streams, width)
         xf = parts.float()
-        scale = 1.0 / (xf.square().mean(dim=-1, keepdim=True) + self.eps).sqrt()
+        scale = tp.rsqrt(xf.square().mean(dim=-1, keepdim=True) + self.eps)
         gain = (1.0 + self.weight.float()).reshape(streams, width)
         return (xf * scale * gain).reshape(x.shape).to(x.dtype)
 
@@ -452,6 +452,8 @@ def chunk_gated_delta_rule(
             )
             return empty, st0
         return empty
+    if tokens < chunk_size:
+        chunk_size = min(chunk_size, 1 << (tokens - 1).bit_length())
     pad = (-tokens) % chunk_size
     if pad:
         q = F.pad(q, (0, 0, 0, pad))
@@ -578,8 +580,16 @@ class GatedDeltaNet(Module):
         q, k = _l2norm(q), _l2norm(k)
         repeat = self.num_value_heads // self.num_key_heads
         if repeat > 1:
-            q = q.repeat_interleave(repeat, dim=1)
-            k = k.repeat_interleave(repeat, dim=1)
+            q = (
+                q.unsqueeze(2)
+                .expand(batch, self.num_key_heads, repeat, tokens, self.key_dim)
+                .reshape(batch, self.num_value_heads, tokens, self.key_dim)
+            )
+            k = (
+                k.unsqueeze(2)
+                .expand(batch, self.num_key_heads, repeat, tokens, self.key_dim)
+                .reshape(batch, self.num_value_heads, tokens, self.key_dim)
+            )
 
         beta = beta.sigmoid().transpose(1, 2)
         decay = -self.a_log.float().exp().reshape(1, -1, 1) * F.softplus(
@@ -1816,7 +1826,11 @@ class Qwen4ForCausalLM(Module):
         return_mtp: bool | None = None,
         return_hidden: bool | None = None,
     ) -> tp.Tensor | MTPOutput:
-        if hasattr(input_ids, "input_ids"):
+        if (
+            not isinstance(input_ids, tp.Tensor)
+            and type(input_ids).__name__ != "Proxy"
+            and hasattr(input_ids, "input_ids")
+        ):
             batch_obj = input_ids
             input_ids = batch_obj.input_ids
             if attention_mask is None:

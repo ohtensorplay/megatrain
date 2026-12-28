@@ -168,7 +168,27 @@ def quantize_nf4(
     }
 
 
-def dequantize_nf4(state: dict[str, Any], *, dtype: Any | None = None) -> Any:
+def _is_tracing_or_compiling(value: Any = None) -> bool:
+    compiler = getattr(tp, "compiler", None)
+    if compiler is not None and (compiler.is_compiling() or compiler.is_exporting()):
+        return True
+    if value is not None:
+        try:
+            from tensorplay.graph.proxy import Proxy
+
+            if isinstance(value, Proxy):
+                return True
+        except Exception:
+            pass
+    return False
+
+
+def dequantize_nf4(
+    state: dict[str, Any],
+    *,
+    dtype: Any | None = None,
+    codebook: Any | None = None,
+) -> Any:
     """Rebuild a dense weight from a packed NF4 state dict."""
     rows = state["out_features"]
     columns = state["in_features"]
@@ -190,10 +210,10 @@ def dequantize_nf4(state: dict[str, Any], *, dtype: Any | None = None) -> Any:
     # Unpack the two nibbles as uint8 *before* widening to long: stacking the
     # small uint8 tensors is ~2x cheaper than stacking two fp32 gather results.
     codes = tp.stack(((packed >> 4), (packed & 15)), dim=-1).reshape(rows, columns).long()
-    codebook = QLoRAConfig.codebook(work_dtype, device)
-    values = tp.take(codebook, codes)
-    dense = values * absmax.repeat_interleave(block, dim=1)
-    return dense if dtype is None else dense.to(dtype)
+    cb = codebook if codebook is not None else QLoRAConfig.codebook(work_dtype, device)
+    values = tp.take(cb, codes)
+    dense = (values.reshape(rows, n_blocks, block) * absmax.unsqueeze(-1)).reshape(rows, columns)
+    return dense if dtype is None or dense.dtype == dtype else dense.to(dtype)
 
 
 class NF4Linear(nn.Module):
@@ -252,18 +272,20 @@ class NF4Linear(nn.Module):
         return getattr(self, "nf4_bias", None)
 
     def forward(self, x: Any) -> Any:
-        # Prefer the fused CUDA NF4 kernel when running on CUDA and installed;
-        # fall back to portable TensorPlay dequantize+linear so megaTrain stays
-        # completely decoupled from megaInfer on every backend.
+        # Prefer the fused CUDA NF4 kernel in eager CUDA execution; use pure
+        # TensorPlay dequantize+linear during graph capture / compilation or on
+        # non-CUDA backends so compiled graphs never alias shared scratch storage.
         nf4_linear_scratch = None
-        if getattr(x.device, "type", str(x.device)) == "cuda":
+        if not _is_tracing_or_compiling(x) and getattr(x.device, "type", str(x.device)) == "cuda":
             try:
                 from megainfer.kernels.nf4_gemm import nf4_linear_scratch
             except ImportError:
                 nf4_linear_scratch = None
 
         if nf4_linear_scratch is None:
-            weight = dequantize_nf4(self.state(), dtype=x.dtype).to(x.device)
+            weight = dequantize_nf4(self.state(), dtype=x.dtype, codebook=self.nf4_codebook)
+            if weight.device != x.device:
+                weight = weight.to(x.device)
             bias = getattr(self, "nf4_bias", None)
             return tp.nn.functional.linear(x, weight, bias)
 

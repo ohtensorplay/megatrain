@@ -313,3 +313,53 @@ def test_packed_quantized_moe_w4a16_fp8_and_kv_cache_cuda():
                 parts.append(sl)
             cached = tp.cat(parts, dim=1)
             assert float((full_logits.float() - cached.float()).abs().max().item()) < 0.03
+
+
+def test_expert_gate_linear_mixed_dtype_amp_backward() -> None:
+    if not tp.cuda.is_available():
+        pytest.skip("CUDA unavailable")
+    from megatrain.moe import _ExpertGateLinear
+
+    tp.manual_seed(42)
+    w = tp.nn.Parameter(tp.randn(4, 32, device="cuda", dtype=tp.float32))
+    x = tp.randn(16, 32, device="cuda", dtype=tp.float32, requires_grad=True)
+    with tp.amp.autocast("cuda", dtype=tp.bfloat16):
+        y = _ExpertGateLinear.apply(x, w, None)
+    assert y.dtype == tp.bfloat16
+    y.float().sum().backward()
+    assert x.grad is not None and x.grad.dtype == tp.float32
+    assert w.grad is not None and w.grad.dtype == tp.float32
+    assert bool(tp.isfinite(x.grad).all()) and bool(tp.isfinite(w.grad).all())
+
+
+def test_moe_static_compile_dispatch_matches_eager() -> None:
+    tp.manual_seed(99)
+    block = MoE(
+        16,
+        4,
+        top_k=2,
+        ffn_hidden=32,
+        activation="silu",
+        gated=True,
+        bias=False,
+        shared_experts=1,
+        device="cpu",
+    )
+    x = tp.randn(2, 6, 16, requires_grad=True)
+    y_eager = block(x)
+    y_eager.sum().backward()
+    gx_eager = x.grad.detach().clone()
+
+    x2 = x.detach().clone().requires_grad_(True)
+    flat = x2.reshape(-1, 16)
+    probs = F.softmax(block.gate(flat).float(), dim=-1)
+    weights, indices = tp.topk(probs, block.top_k, dim=-1)
+    weights = weights / weights.sum(dim=-1, keepdim=True).clamp(min=1e-9)
+    y_static = block._forward_static_compile(flat, weights, indices)
+    for sh in block.shared:
+        y_static = y_static + sh(flat)
+    y_static = y_static.reshape(x2.shape)
+    y_static.sum().backward()
+
+    assert tp.allclose(y_static, y_eager, atol=1e-5)
+    assert tp.allclose(x2.grad, gx_eager, atol=1e-5)

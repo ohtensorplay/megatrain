@@ -393,7 +393,8 @@ class _GroupedMM(Function):
     def forward(ctx, x, weight, offs):
         ctx.save_for_backward(x, weight, offs)
         with tp.no_grad():
-            return F.grouped_mm(x, weight, offs)
+            w_cast = weight if weight.dtype == x.dtype else weight.to(x.dtype)
+            return F.grouped_mm(x, w_cast, offs)
 
     @staticmethod
     def backward(ctx, grad_out):
@@ -401,9 +402,16 @@ class _GroupedMM(Function):
         grad_w_fn = _get_triton_grouped_grad_w()
         with tp.no_grad():
             grad_out_c = grad_out.contiguous()
+            dt = grad_out_c.dtype
+            w_cast = weight if weight.dtype == dt else weight.to(dt)
+            x_cast = x if x.dtype == dt else x.to(dt)
             # F.grouped_mm consumes transposed strides directly (zero HBM copy, ~2.7x faster)
-            grad_x = F.grouped_mm(grad_out_c, weight.transpose(1, 2), offs)
-            grad_w = grad_w_fn(x, grad_out_c, offs, weight.shape[0])
+            grad_x = F.grouped_mm(grad_out_c, w_cast.transpose(1, 2), offs)
+            if grad_x.dtype != x.dtype:
+                grad_x = grad_x.to(x.dtype)
+            grad_w = grad_w_fn(x_cast, grad_out_c, offs, weight.shape[0])
+            if grad_w.dtype != weight.dtype:
+                grad_w = grad_w.to(weight.dtype)
         return grad_x, grad_w, None
 
 
@@ -413,14 +421,20 @@ class _GroupedMMFrozenWeight(Function):
     @staticmethod
     def forward(ctx, x, weight, offs):
         ctx.save_for_backward(weight, offs)
+        ctx.x_dtype = x.dtype
         with tp.no_grad():
-            return F.grouped_mm(x, weight, offs)
+            w_cast = weight if weight.dtype == x.dtype else weight.to(x.dtype)
+            return F.grouped_mm(x, w_cast, offs)
 
     @staticmethod
     def backward(ctx, grad_out):
         weight, offs = ctx.saved_tensors
         with tp.no_grad():
-            grad_x = F.grouped_mm(grad_out.contiguous(), weight.transpose(1, 2), offs)
+            grad_out_c = grad_out.contiguous()
+            w_cast = weight if weight.dtype == grad_out_c.dtype else weight.to(grad_out_c.dtype)
+            grad_x = F.grouped_mm(grad_out_c, w_cast.transpose(1, 2), offs)
+            if grad_x.dtype != ctx.x_dtype:
+                grad_x = grad_x.to(ctx.x_dtype)
         return grad_x, None, None
 
 
@@ -703,11 +717,33 @@ class _ExpertGateLinear(Function):
     @staticmethod
     def backward(ctx, grad):
         x, weight = ctx.saved_tensors
-        grad_weight = grad.t() @ x
+        compute_dtype = grad.dtype
+        x_cast = x if x.dtype == compute_dtype else x.to(compute_dtype)
+        w_cast = weight if weight.dtype == compute_dtype else weight.to(compute_dtype)
+        grad_weight = grad.t() @ x_cast
+        if grad_weight.dtype != weight.dtype:
+            grad_weight = grad_weight.to(weight.dtype)
         if _group_size(ctx.group) > 1:
             _dist().all_reduce(grad_weight, op=_dist().ReduceOp.SUM, group=ctx.group)
-        grad_x = grad @ weight
+        grad_x = grad @ w_cast
+        if grad_x.dtype != x.dtype:
+            grad_x = grad_x.to(x.dtype)
         return grad_x, grad_weight, None
+
+
+def _is_tracing_or_compiling(value=None) -> bool:
+    compiler = getattr(tp, "compiler", None)
+    if compiler is not None and (compiler.is_compiling() or compiler.is_exporting()):
+        return True
+    if value is not None:
+        try:
+            from tensorplay.graph.proxy import Proxy
+
+            if isinstance(value, Proxy):
+                return True
+        except Exception:
+            pass
+    return False
 
 
 class ExpertMLP(Module):
@@ -899,12 +935,65 @@ class MoE(Module):
 
     def _can_use_grouped_cuda(self, x) -> bool:
         return (
-            x.device.type == "cuda"
+            not _is_tracing_or_compiling(x)
+            and x.device.type == "cuda"
             and self.gated
             and not self.bias
             and self.local_experts >= 2
+            and (
+                self.packed
+                or all(
+                    type(e.gate) is Linear and type(e.fc1) is Linear and type(e.fc2) is Linear
+                    for e in self.experts
+                )
+            )
             and _get_triton_grouped_grad_w() is not None
         )
+
+    def _forward_static_compile(self, flat, weights, indices):
+        """Static-shape expert dispatch without data-dependent bincount/nonzero breaks."""
+        one_hot = F.one_hot(indices, self.num_experts).to(weights.dtype)
+        routing_w = (one_hot * weights.unsqueeze(-1)).sum(dim=1)
+        if self.world > 1:
+            routing_w = routing_w[:, self.expert_start : self.expert_start + self.local_experts]
+        routing_w = routing_w.to(flat.dtype)
+
+        if self.packed:
+            w_gu = self.w_gate_up
+            w_dn = self.w_down
+            if w_gu.dtype != flat.dtype:
+                w_gu = w_gu.to(flat.dtype)
+            if w_dn.dtype != flat.dtype:
+                w_dn = w_dn.to(flat.dtype)
+            x_e = flat.unsqueeze(0).expand(self.local_experts, flat.shape[0], self.hidden)
+            gu = tp.bmm(x_e, w_gu)
+            g_part, u_part = gu.chunk(2, dim=-1)
+            y = tp.bmm(F.silu(g_part) * u_part, w_dn)
+            return (y * routing_w.t().unsqueeze(-1)).sum(dim=0)
+
+        if (
+            self.gated
+            and not self.bias
+            and all(
+                type(e.gate) is Linear and type(e.fc1) is Linear and type(e.fc2) is Linear
+                for e in self.experts
+            )
+        ):
+            w_gu = tp.cat(
+                [tp.cat((e.gate.weight, e.fc1.weight), dim=0) for e in self.experts], dim=0
+            )
+            gu = F.linear(flat, w_gu).reshape(flat.shape[0], self.local_experts, 2, self.ffn_hidden)
+            h = (F.silu(gu[:, :, 0, :]) * gu[:, :, 1, :]).transpose(0, 1)
+            w_dn = tp.stack([e.fc2.weight.t() for e in self.experts], dim=0)
+            if w_dn.dtype != h.dtype:
+                w_dn = w_dn.to(h.dtype)
+            y = tp.bmm(h, w_dn)
+            return (y * routing_w.t().unsqueeze(-1)).sum(dim=0)
+
+        out = tp.zeros_like(flat)
+        for local in range(self.local_experts):
+            out = out + self.experts[local](flat) * routing_w[:, local : local + 1]
+        return out
 
     def _forward_grouped_cuda(self, flat, weights, indices):
         tokens = flat.shape[0]
@@ -975,15 +1064,20 @@ class MoE(Module):
         if hidden != self.hidden:
             raise ValueError(f"expected hidden {self.hidden}, got {hidden}")
         flat = x.reshape(-1, hidden)
-        # The input gradient is partial on every rank; sum it once at the end
-        # so the layers before the block see the complete gradient.
-        routed_input = _SumGradAcrossGroup.apply(flat, self.group)
-        logits = _ExpertGateLinear.apply(routed_input, self.gate.weight, self.group)
-        probs = F.softmax(logits, dim=-1)
+        if self.world > 1:
+            # The input gradient is partial on every rank; sum it once at the end
+            # so the layers before the block see the complete gradient.
+            routed_input = _SumGradAcrossGroup.apply(flat, self.group)
+            logits = _ExpertGateLinear.apply(routed_input, self.gate.weight, self.group)
+        else:
+            logits = self.gate(flat)
+        probs = F.softmax(logits.float(), dim=-1)
         weights, indices = tp.topk(probs, self.top_k, dim=-1)
         weights = weights / weights.sum(dim=-1, keepdim=True).clamp(min=1e-9)
 
-        if self._can_use_grouped_cuda(flat):
+        if _is_tracing_or_compiling(flat):
+            out = self._forward_static_compile(flat, weights, indices)
+        elif self._can_use_grouped_cuda(flat):
             out = self._forward_grouped_cuda(flat, weights, indices)
         elif self.packed:
             out = tp.zeros_like(flat)
@@ -997,12 +1091,16 @@ class MoE(Module):
                 gate_weight = (weights * matched.to(weights.dtype)).sum(dim=-1, keepdim=True)[
                     token_index
                 ]
-                gu = flat[token_index] @ self.w_gate_up[local]
+                w_gu = self.w_gate_up[local]
+                if w_gu.dtype != flat.dtype:
+                    w_gu = w_gu.to(flat.dtype)
+                w_dn = self.w_down[local]
+                if w_dn.dtype != flat.dtype:
+                    w_dn = w_dn.to(flat.dtype)
+                gu = flat[token_index] @ w_gu
                 g_part, u_part = gu.chunk(2, dim=-1)
-                expert_out = (
-                    (F.silu(g_part) * u_part) @ self.w_down[local] * gate_weight.to(flat.dtype)
-                )
-                out = out.index_add(0, token_index, expert_out)
+                expert_out = (F.silu(g_part) * u_part) @ w_dn * gate_weight.to(flat.dtype)
+                out = out.index_add(0, token_index, expert_out.to(out.dtype))
         else:
             out = tp.zeros_like(flat)
             for local in range(self.local_experts):
@@ -1015,12 +1113,13 @@ class MoE(Module):
                 gate_weight = (weights * matched.to(weights.dtype)).sum(dim=-1, keepdim=True)[
                     token_index
                 ]
-                expert_out = self.experts[local](flat[token_index]) * gate_weight
-                out = out.index_add(0, token_index, expert_out)
+                expert_out = self.experts[local](flat[token_index]) * gate_weight.to(flat.dtype)
+                out = out.index_add(0, token_index, expert_out.to(out.dtype))
 
         # Each rank holds only its experts' contribution; sum them so every
         # rank has the complete block output.
-        out = _AllReduceSum.apply(out, self.group)
+        if self.world > 1:
+            out = _AllReduceSum.apply(out, self.group)
         if self.shared is not None:
             for expert in self.shared:
                 out = out + expert(flat)

@@ -2654,9 +2654,9 @@ class GenericCausalLMForTraining(nn.Module):
             )
             if position_ids is None:
                 pos_in = tp.broadcast_to(
-                    tp.arange(past_len, past_len + seq_len, dtype=tp.long)
-                    .to(in_dev)
-                    .reshape(1, -1),
+                    tp.arange(past_len, past_len + seq_len, dtype=tp.long, device=in_dev).reshape(
+                        1, -1
+                    ),
                     (bsz, seq_len),
                 )
             else:
@@ -2700,9 +2700,9 @@ class GenericCausalLMForTraining(nn.Module):
                 )
             if position_ids is None:
                 pos_in = tp.broadcast_to(
-                    tp.arange(past_len, past_len + seq_len, dtype=tp.long)
-                    .to(ids_in.device)
-                    .reshape(1, -1),
+                    tp.arange(
+                        past_len, past_len + seq_len, dtype=tp.long, device=ids_in.device
+                    ).reshape(1, -1),
                     ids_in.shape,
                 )
             else:
