@@ -3,7 +3,20 @@ name: CI
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - "docs/**"
+      - "devdoc/**"
+      - "**/*.md"
+      - "AGENTS.md"
+      - "LICENSE*"
   pull_request:
+    paths-ignore:
+      - "docs/**"
+      - "devdoc/**"
+      - "**/*.md"
+      - "AGENTS.md"
+      - "LICENSE*"
+  workflow_dispatch:
 
 # A superseded run on the same branch tells nobody anything.
 concurrency:
@@ -17,6 +30,10 @@ jobs:
   lint:
     name: lint (${{ matrix.python-version }})
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      PIP_DEFAULT_TIMEOUT: "120"
+      PIP_RETRIES: "5"
     strategy:
       fail-fast: false
       matrix:
@@ -37,12 +54,16 @@ jobs:
   test:
     name: test (${{ matrix.python-version }})
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         python-version: ["3.12", "3.13"]
     env:
       PIP_EXTRA_INDEX_URL: ${{ vars.PIP_EXTRA_INDEX_URL || secrets.PIP_EXTRA_INDEX_URL || 'https://download.tensorplay.cn/simple' }}
+      PIP_DEFAULT_TIMEOUT: "120"
+      PIP_RETRIES: "5"
+      UV_HTTP_TIMEOUT: "120"
     steps:
       - uses: actions/checkout@v4
         with:
@@ -60,19 +81,33 @@ jobs:
           python-version: ${{ matrix.python-version }}
       - name: Install
         run: |
-          python -m pip install --upgrade pip
+          set -euo pipefail
+          pip_retry() {
+            local attempt
+            for attempt in 1 2 3 4; do
+              if python -m pip install --disable-pip-version-check "$@"; then
+                return 0
+              fi
+              if (( attempt < 4 )); then
+                echo "pip install failed (attempt ${attempt}/4); retrying..." >&2
+                sleep "$((attempt * 5))"
+              fi
+            done
+            return 1
+          }
           tag="$(python -c 'import sys; print(f"cp{sys.version_info.major}{sys.version_info.minor}")')"
-          spec="$(curl -fsSL "${PIP_EXTRA_INDEX_URL%/}/tensorplay/" 2>/dev/null | python -c "import re,sys; html=sys.stdin.read().replace('%2B','+'); vers=sorted(set(re.findall(r'tensorplay-(1\.\d+\.0\.dev\d+)\+cpu-${tag}-${tag}-manylinux', html))); print(f'tensorplay=={vers[-1]}+cpu' if vers else '')" || true)"
+          spec="$(curl -fsSL --retry 4 --retry-delay 3 --connect-timeout 20 --max-time 60 "${PIP_EXTRA_INDEX_URL%/}/tensorplay/" 2>/dev/null | python -c "import re,sys; html=sys.stdin.read().replace('%2B','+'); vers=sorted(set(re.findall(r'tensorplay-(1\.\d+\.0\.dev\d+)\+cpu-${tag}-${tag}-manylinux', html))); print(f'tensorplay=={vers[-1]}+cpu' if vers else '')" || true)"
           if [ -n "$spec" ]; then
             echo "Installing TensorPlay spec: $spec"
-            python -m pip install --pre "$spec"
+            pip_retry --pre "$spec"
           else
             echo "Installing TensorPlay fallback: tensorplay==1.3.0 (PyPI CPU)"
-            env -u PIP_EXTRA_INDEX_URL python -m pip install "tensorplay==1.3.0"
+            env -u PIP_EXTRA_INDEX_URL python -m pip install --disable-pip-version-check "tensorplay==1.3.0"
           fi
-          python -m pip install -e ./tensorplay-observability
-          python -m pip install -e "./megatrain[test]"
-          python -m pip install "tokenizers>=0.22,<1" "orjson>=3.10" "pillow>=10.0" "fastapi>=0.115" "httpx>=0.27" "jinja2>=3.1"
+          pip_retry -e ./tensorplay-observability
+          pip_retry -e ./megatrain/packages/mega-model
+          pip_retry -e "./megatrain[test]"
+          pip_retry "tokenizers>=0.22,<1" "orjson>=3.10" "pillow>=10.0" "fastapi>=0.115" "httpx>=0.27" "jinja2>=3.1"
       # CI installs the published stack, which does not carry the local
       # fused-CE patch (devdocs/performance.md §4.6). The kernel-only
       # tests skip in that
@@ -93,6 +128,10 @@ jobs:
   package:
     name: package
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      PIP_DEFAULT_TIMEOUT: "120"
+      PIP_RETRIES: "5"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
