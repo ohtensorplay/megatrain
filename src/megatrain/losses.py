@@ -15,6 +15,9 @@ so accumulation is exact for any token-budget packing.
 
 from __future__ import annotations
 
+from contextlib import nullcontext
+from typing import Any
+
 import tensorplay as tp
 import tensorplay.nn.functional as F
 
@@ -346,6 +349,117 @@ def sft_loss(
     return loss, diag
 
 
+class _ChunkedLinearCrossEntropy(tp.autograd.Function):
+    """Exact sequence-chunked linear cross-entropy with O(chunk_tokens * vocab) peak HBM.
+
+    Never retains all ``[N, vocab]`` chunk logits simultaneously across forward/backward:
+    forward evaluates one ``[chunk, vocab]`` slice at a time under ``no_grad()``, and
+    backward recomputes one slice at a time via ``F.linear_cross_entropy`` so large
+    vocabularies (e.g. 248,320) stay strictly under ~250-500 MB peak logits HBM even
+    at ``pack_tokens=4096`` or multi-pair APO-zero micro-batches with GC disabled.
+    """
+
+    @staticmethod
+    def forward(
+        ctx: Any,
+        rows: tp.Tensor,
+        head_weight: tp.Tensor,
+        targets: tp.Tensor,
+        head_bias: tp.Tensor | None,
+        ignore_index: int,
+        chunk_tokens: int,
+    ) -> tp.Tensor:
+        if head_bias is not None:
+            ctx.save_for_backward(rows, head_weight, targets, head_bias)
+            ctx.has_bias = True
+            ctx.bias_needs_grad = bool(head_bias.requires_grad)
+        else:
+            ctx.save_for_backward(rows, head_weight, targets)
+            ctx.has_bias = False
+            ctx.bias_needs_grad = False
+        ctx.ignore_index = int(ignore_index)
+        ctx.chunk_tokens = max(1, int(chunk_tokens))
+        ctx.weight_needs_grad = bool(head_weight.requires_grad)
+
+        n_rows = int(rows.shape[0])
+        dev = rows.device
+        dev_cm = tp.cuda.device(dev) if getattr(dev, "type", None) == "cuda" else nullcontext()
+        pieces: list[tp.Tensor] = []
+        with dev_cm, tp.no_grad():
+            for start in range(0, n_rows, ctx.chunk_tokens):
+                end = min(start + ctx.chunk_tokens, n_rows)
+                pieces.append(
+                    F.linear_cross_entropy(
+                        rows[start:end],
+                        head_weight,
+                        targets[start:end],
+                        linear_bias=head_bias,
+                        ignore_index=ctx.ignore_index,
+                        reduction="none",
+                    )
+                )
+        return pieces[0] if len(pieces) == 1 else tp.cat(pieces, dim=0)
+
+    @staticmethod
+    def backward(ctx: Any, grad_output: tp.Tensor):
+        if ctx.has_bias:
+            rows, head_weight, targets, head_bias = ctx.saved_tensors
+        else:
+            rows, head_weight, targets = ctx.saved_tensors
+            head_bias = None
+        n_rows = int(rows.shape[0])
+        dev = rows.device
+        dev_cm = tp.cuda.device(dev) if getattr(dev, "type", None) == "cuda" else nullcontext()
+        grad_rows_parts: list[tp.Tensor] = []
+        grad_weight: tp.Tensor | None = None
+        grad_bias: tp.Tensor | None = None
+
+        with dev_cm, tp.enable_grad():
+            for start in range(0, n_rows, ctx.chunk_tokens):
+                end = min(start + ctx.chunk_tokens, n_rows)
+                r_chunk = rows[start:end].detach().requires_grad_(True)
+                w_arg = (
+                    head_weight.detach().requires_grad_(True)
+                    if ctx.weight_needs_grad
+                    else head_weight.detach()
+                )
+                b_arg = (
+                    head_bias.detach().requires_grad_(True)
+                    if ctx.bias_needs_grad
+                    else (head_bias.detach() if head_bias is not None else None)
+                )
+                ce_chunk = F.linear_cross_entropy(
+                    r_chunk,
+                    w_arg,
+                    targets[start:end],
+                    linear_bias=b_arg,
+                    ignore_index=ctx.ignore_index,
+                    reduction="none",
+                )
+                inputs: list[tp.Tensor] = [r_chunk]
+                if ctx.weight_needs_grad:
+                    inputs.append(w_arg)
+                if ctx.bias_needs_grad:
+                    assert b_arg is not None
+                    inputs.append(b_arg)
+                grads = tp.autograd.grad(ce_chunk, inputs, grad_outputs=grad_output[start:end])
+                grad_rows_parts.append(grads[0])
+                g_idx = 1
+                if ctx.weight_needs_grad:
+                    gw = grads[g_idx]
+                    grad_weight = gw if grad_weight is None else (grad_weight + gw)
+                    g_idx += 1
+                if ctx.bias_needs_grad:
+                    gb = grads[g_idx]
+                    grad_bias = gb if grad_bias is None else (grad_bias + gb)
+                del ce_chunk, r_chunk, w_arg, b_arg, grads
+
+        grad_rows = (
+            grad_rows_parts[0] if len(grad_rows_parts) == 1 else tp.cat(grad_rows_parts, dim=0)
+        )
+        return grad_rows, grad_weight, None, grad_bias, None, None
+
+
 def _linear_cross_entropy_on_device(
     rows: tp.Tensor,
     head_weight: tp.Tensor,
@@ -355,7 +469,7 @@ def _linear_cross_entropy_on_device(
     ignore_index: int = -100,
     ce_chunk_tokens: int | None = None,
 ) -> tp.Tensor:
-    """Run ``F.linear_cross_entropy(..., reduction='none')`` with 2-GPU guard and chunking."""
+    """Run ``F.linear_cross_entropy(..., reduction='none')`` with 2-GPU guard and O(chunk) HBM."""
 
     def _run_slice(r_slice: tp.Tensor, t_slice: tp.Tensor) -> tp.Tensor:
         if getattr(r_slice.device, "type", None) == "cuda":
@@ -383,6 +497,20 @@ def _linear_cross_entropy_on_device(
 
     n_rows = int(rows.shape[0])
     if ce_chunk_tokens is not None and ce_chunk_tokens > 0 and n_rows > ce_chunk_tokens:
+        needs_grad = bool(
+            rows.requires_grad
+            or head_weight.requires_grad
+            or (head_bias is not None and head_bias.requires_grad)
+        )
+        if tp.is_grad_enabled() and needs_grad:
+            return _ChunkedLinearCrossEntropy.apply(
+                rows,
+                head_weight,
+                targets,
+                head_bias,
+                int(ignore_index),
+                int(ce_chunk_tokens),
+            )
         pieces = [
             _run_slice(
                 rows[start : start + ce_chunk_tokens],
@@ -407,7 +535,7 @@ def sft_loss_with_head(
     mtp_hidden=None,
     mtp_logits=None,
     mtp_loss_coef: float = 0.0,
-    ce_chunk_tokens: int | None = None,
+    ce_chunk_tokens: int | None = 1024,
 ):
     """Next-token CE whose projection never materializes its logits.
 

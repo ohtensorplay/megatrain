@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Reference-free and reference-based alignment losses for megaTrain.
 
-Covers modern post-training preference objectives with zero PyTorch / HuggingFace
+Covers modern post-training preference objectives with pure TensorPlay
 dependencies:
 - :func:`dpo_loss`: Direct Preference Optimization (sigmoid, IPO, label smoothing).
 - :func:`orpo_loss`: Odds Ratio Preference Optimization (monolithic, reference-free,
@@ -11,6 +11,11 @@ dependencies:
   Bradley-Terry with target reward margin).
 - :func:`kto_loss`: Kahneman-Tversky Optimization (unpaired binary desirable/undesirable
   feedback with prospect-theoretic weighting).
+- :func:`apo_zero_loss`: Anchored Preference Optimization — APO-zero (D'Oosterlinck et al.
+  2024; explicitly pushes chosen UP and rejected DOWN relative to reference, eliminating
+  Likelihood Displacement).
+- :func:`apo_down_loss`: Anchored Preference Optimization — APO-down (D'Oosterlinck et al.
+  2024; keeps strong SFT chosen anchored while sharply pushing down rejected responses).
 - :func:`sequence_logprobs`: extracts summed and length-normalized response log-probabilities
   from model logits, token ids, and loss masks.
 """
@@ -31,10 +36,12 @@ from .losses import (
     token_logprobs,
 )
 
-ALIGNMENT_LOSS_TYPES = ("dpo", "orpo", "simpo", "kto")
+ALIGNMENT_LOSS_TYPES = ("dpo", "orpo", "simpo", "kto", "apo_zero", "apo_down")
 
 __all__ = [
     "ALIGNMENT_LOSS_TYPES",
+    "apo_down_loss",
+    "apo_zero_loss",
     "dpo_loss",
     "kto_loss",
     "orpo_loss",
@@ -312,6 +319,142 @@ def kto_loss(
     return total_loss, diag
 
 
+def _upcast_apo_logps(
+    chosen_logps: tp.Tensor,
+    rejected_logps: tp.Tensor,
+    ref_chosen_logps: tp.Tensor,
+    ref_rejected_logps: tp.Tensor,
+) -> tuple[tp.Tensor, tp.Tensor, tp.Tensor, tp.Tensor]:
+    """Promote low-precision (BF16/FP16) log-probs to float32 to prevent cancellation."""
+    c = (
+        chosen_logps
+        if chosen_logps.dtype in (tp.float32, tp.float64)
+        else chosen_logps.to(tp.float32)
+    )
+    r = (
+        rejected_logps
+        if rejected_logps.dtype in (tp.float32, tp.float64)
+        else rejected_logps.to(tp.float32)
+    )
+    ref_c = ref_chosen_logps if ref_chosen_logps.dtype == c.dtype else ref_chosen_logps.to(c.dtype)
+    ref_r = (
+        ref_rejected_logps
+        if ref_rejected_logps.dtype == r.dtype
+        else ref_rejected_logps.to(r.dtype)
+    )
+    return c, r, ref_c, ref_r
+
+
+def apo_zero_loss(
+    chosen_logps: tp.Tensor,
+    rejected_logps: tp.Tensor,
+    ref_chosen_logps: tp.Tensor,
+    ref_rejected_logps: tp.Tensor,
+    *,
+    beta: float = 0.1,
+) -> tuple[tp.Tensor, dict[str, tp.Tensor]]:
+    """Anchored Preference Optimization — APO-zero (D'Oosterlinck et al. 2024).
+
+    Explicitly pushes chosen log-probabilities UP and rejected log-probabilities
+    DOWN relative to a frozen reference policy, eliminating SimPO/DPO Likelihood
+    Displacement on literary prose:
+    ``chosen_delta = chosen_logps - ref_chosen_logps``
+    ``rejected_delta = rejected_logps - ref_rejected_logps``
+    ``loss = (-sigmoid(beta * chosen_delta) + sigmoid(beta * rejected_delta)).mean()``.
+
+    Args:
+        chosen_logps: ``[B]`` policy log-probabilities of chosen responses.
+        rejected_logps: ``[B]`` policy log-probabilities of rejected responses.
+        ref_chosen_logps: ``[B]`` frozen reference log-probabilities of chosen responses.
+        ref_rejected_logps: ``[B]`` frozen reference log-probabilities of rejected responses.
+        beta: positive scaling temperature (typically 0.1).
+
+    Returns:
+        ``(scalar_loss, diagnostics_dict)``.
+    """
+    if beta <= 0.0:
+        raise ValueError(f"beta must be positive, got {beta}")
+
+    c, r, ref_c, ref_r = _upcast_apo_logps(
+        chosen_logps, rejected_logps, ref_chosen_logps, ref_rejected_logps
+    )
+    chosen_delta = c - ref_c
+    rejected_delta = r - ref_r
+    chosen_reward = beta * chosen_delta
+    rejected_reward = beta * rejected_delta
+    reward_margin = chosen_reward - rejected_reward
+
+    loss = -F.sigmoid(chosen_reward) + F.sigmoid(rejected_reward)
+    mean_loss = loss.mean()
+    accuracy = (reward_margin > 0.0).to(reward_margin.dtype).mean()
+
+    diag = {
+        "loss": mean_loss.detach(),
+        "chosen_reward": chosen_reward.detach().mean(),
+        "rejected_reward": rejected_reward.detach().mean(),
+        "reward_margin": reward_margin.detach().mean(),
+        "reward_accuracy": accuracy.detach(),
+        "chosen_delta": chosen_delta.detach().mean(),
+        "rejected_delta": rejected_delta.detach().mean(),
+    }
+    return mean_loss, diag
+
+
+def apo_down_loss(
+    chosen_logps: tp.Tensor,
+    rejected_logps: tp.Tensor,
+    ref_chosen_logps: tp.Tensor,
+    ref_rejected_logps: tp.Tensor,
+    *,
+    beta: float = 0.1,
+) -> tuple[tp.Tensor, dict[str, tp.Tensor]]:
+    """Anchored Preference Optimization — APO-down (D'Oosterlinck et al. 2024).
+
+    Anchors high-craft SFT chosen responses while sharply pushing down dispreferred
+    rejected responses (D'Oosterlinck et al. 2024, Eq. 8):
+    ``chosen_delta = chosen_logps - ref_chosen_logps``
+    ``rejected_delta = rejected_logps - ref_rejected_logps``
+    ``loss = (sigmoid(beta * chosen_delta)``
+    ``- sigmoid(beta * (chosen_delta - rejected_delta))).mean()``.
+
+    Args:
+        chosen_logps: ``[B]`` policy log-probabilities of chosen responses.
+        rejected_logps: ``[B]`` policy log-probabilities of rejected responses.
+        ref_chosen_logps: ``[B]`` frozen reference log-probabilities of chosen responses.
+        ref_rejected_logps: ``[B]`` frozen reference log-probabilities of rejected responses.
+        beta: positive scaling temperature (typically 0.1).
+
+    Returns:
+        ``(scalar_loss, diagnostics_dict)``.
+    """
+    if beta <= 0.0:
+        raise ValueError(f"beta must be positive, got {beta}")
+
+    c, r, ref_c, ref_r = _upcast_apo_logps(
+        chosen_logps, rejected_logps, ref_chosen_logps, ref_rejected_logps
+    )
+    chosen_delta = c - ref_c
+    rejected_delta = r - ref_r
+    chosen_reward = beta * chosen_delta
+    rejected_reward = beta * rejected_delta
+    reward_margin = chosen_reward - rejected_reward
+
+    loss = F.sigmoid(chosen_reward) - F.sigmoid(reward_margin)
+    mean_loss = loss.mean()
+    accuracy = (reward_margin > 0.0).to(reward_margin.dtype).mean()
+
+    diag = {
+        "loss": mean_loss.detach(),
+        "chosen_reward": chosen_reward.detach().mean(),
+        "rejected_reward": rejected_reward.detach().mean(),
+        "reward_margin": reward_margin.detach().mean(),
+        "reward_accuracy": accuracy.detach(),
+        "chosen_delta": chosen_delta.detach().mean(),
+        "rejected_delta": rejected_delta.detach().mean(),
+    }
+    return mean_loss, diag
+
+
 def sequence_logprobs_with_head(
     hidden: tp.Tensor,
     batch: TensorBatch,
@@ -446,6 +589,8 @@ def preference_step(
     beta: float = 0.1,
     lambda_or: float = 0.1,
     gamma: float = 0.5,
+    ref_chosen_logps: tp.Tensor | None = None,
+    ref_rejected_logps: tp.Tensor | None = None,
     device: str = "cpu",
     ce_chunk_tokens: int | None = 1024,
 ) -> tuple[tp.Tensor, dict[str, tp.Tensor]]:
@@ -458,7 +603,7 @@ def preference_step(
     ``[2*B, L, vocab]`` logits and derives chosen SFT-NLL with zero redundant CE
     passes.
 
-    Supported objectives: ``"orpo"``, ``"simpo"``, ``"dpo"``.
+    Supported objectives: ``"orpo"``, ``"simpo"``, ``"dpo"``, ``"apo_zero"``, ``"apo_down"``.
     """
     n_pairs = batch.size
     tb_pair = TensorBatch(concat_preference_batch(batch), device=device)
@@ -514,7 +659,21 @@ def preference_step(
     if objective == "simpo":
         return simpo_loss(mean_c, mean_r, beta=beta if beta != 0.1 else 2.0, gamma=gamma)
     if objective == "dpo":
-        return dpo_loss(sum_c, sum_r, beta=beta)
+        return dpo_loss(
+            sum_c,
+            sum_r,
+            ref_chosen_logps=ref_chosen_logps,
+            ref_rejected_logps=ref_rejected_logps,
+            beta=beta,
+        )
+    if objective in ("apo_zero", "apo_down"):
+        if ref_chosen_logps is None or ref_rejected_logps is None:
+            raise ValueError(
+                f"objective={objective!r} requires ref_chosen_logps and ref_rejected_logps"
+            )
+        fn_apo = apo_zero_loss if objective == "apo_zero" else apo_down_loss
+        return fn_apo(sum_c, sum_r, ref_chosen_logps, ref_rejected_logps, beta=beta)
     raise ValueError(
-        f"unknown preference objective: {objective!r}; choose 'orpo', 'simpo', or 'dpo'"
+        f"unknown preference objective: {objective!r}; "
+        "choose 'orpo', 'simpo', 'dpo', 'apo_zero', or 'apo_down'"
     )

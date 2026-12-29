@@ -46,7 +46,7 @@ class StageTransfer(tp.autograd.Function):
         if tensor.device == dst:
             return tensor
         src = tensor if tensor.is_contiguous() else tensor.contiguous()
-        return src.to(dst)
+        return src.to(dst, non_blocking=True)
 
     @staticmethod
     def backward(ctx: Any, grad_output: tp.Tensor) -> tuple[tp.Tensor | None, None]:
@@ -55,7 +55,7 @@ class StageTransfer(tp.autograd.Function):
         if grad_output.device == ctx.src_device:
             return grad_output, None
         grad_src = grad_output if grad_output.is_contiguous() else grad_output.contiguous()
-        moved = grad_src.to(ctx.src_device)
+        moved = grad_src.to(ctx.src_device, non_blocking=True)
         # Keep active CUDA device aligned with the upstream stage during backward
         # (including activation-checkpoint recompute on earlier stages).
         if getattr(ctx.src_device, "type", None) == "cuda":
@@ -164,7 +164,7 @@ class StagePlacement:
         if tensor.device == dst:
             return tensor
         src = tensor if tensor.is_contiguous() else tensor.contiguous()
-        return src.to(dst)
+        return src.to(dst, non_blocking=True)
 
     @staticmethod
     def transfer(tensor: tp.Tensor, dst_device: Any) -> tp.Tensor:
@@ -265,4 +265,169 @@ class PipelineRunner:
         )
 
 
-__all__ = ["PipelineRunner", "StagePlacement", "StageTransfer"]
+def supports_two_stage_1f1b(model: Any) -> bool:
+    """Return True if ``model`` exposes 2-stage ``StagePlacement`` + stage forward hooks."""
+    placement = getattr(model, "stage_placement", None)
+    if placement is None or getattr(placement, "num_stages", 0) != 2:
+        return False
+    cfg = getattr(model, "config", None)
+    if cfg is not None and int(getattr(cfg, "num_loops", 1) or 1) != 1:
+        return False
+    return callable(getattr(model, "forward_stage0", None)) and callable(
+        getattr(model, "forward_stage1", None)
+    )
+
+
+def run_two_stage_1f1b(
+    model: Any,
+    microbatches: Sequence[Any],
+    loss_fn: Callable[[tp.Tensor, Any], tuple[tp.Tensor, Any]],
+    *,
+    return_hidden: bool = True,
+    return_mtp: bool = False,
+    autocast_device: str | None = None,
+    autocast_dtype: Any = tp.bfloat16,
+    autocast_enabled: bool = False,
+) -> list[tuple[tp.Tensor, Any]]:
+    """Execute an exact-gradient 2-Stage 1F1B micro-batch schedule across two local devices.
+
+    Decouples Stage 0 (``dev0``, layers ``0..split-1``) and Stage 1 (``dev1``, layers
+    ``split..N-1`` + norm + loss) at the boundary hidden state via contiguous async
+    P2P copies (``non_blocking=True`` -> ``cudaMemcpyPeerAsync``), caps live activations
+    at **2** microbatches on ``dev0`` and **1** on ``dev1``, and dispatches Stage-1
+    backward of microbatch ``k`` and Stage-0 backward of microbatch ``k-1`` **concurrently**
+    through a single GIL-free ``tp.autograd.backward([loss_k, h0_prev], [ones, g0_prev])``
+    onto TensorPlay's per-device C++ autograd worker threads.
+
+    ``loss_fn(stage1_out, microbatch)`` runs on ``dev1`` and must return
+    ``(scaled_loss_for_backward, aux_payload)``. Returns the list of
+    ``(detached_scaled_loss, aux_payload)`` in input microbatch order (zero host sync).
+    """
+    n_micro = len(microbatches)
+    if n_micro == 0:
+        return []
+    if not supports_two_stage_1f1b(model):
+        raise ValueError(
+            "run_two_stage_1f1b requires a 2-stage StagePlacement model with "
+            "forward_stage0 and forward_stage1"
+        )
+
+    placement: StagePlacement = model.stage_placement
+    dev0 = placement.input_device
+    dev1 = placement.output_device
+    same_dev = dev0 == dev1
+
+    def _amp_cm():
+        if autocast_enabled and autocast_device:
+            return tp.amp.autocast(autocast_device, dtype=autocast_dtype, enabled=True)
+        return nullcontext()
+
+    def _move_async(t: tp.Tensor, dst: tp.device) -> tp.Tensor:
+        if t.device == dst:
+            return t.detach().clone()
+        src = t.detach()
+        if not src.is_contiguous():
+            src = src.contiguous()
+        return src.to(dst, non_blocking=True)
+
+    def _fwd0(mb: Any) -> tuple[tp.Tensor, Any, tp.Tensor]:
+        with _amp_cm():
+            h0, s_ctx = model.forward_stage0(mb)
+        h1_in = _move_async(h0, dev1).requires_grad_(True)
+        return h0, s_ctx, h1_in
+
+    # Warmup: F0(0) -> async P2P to dev1
+    h0_queue: list[tp.Tensor] = []
+    ctx_queue: list[Any] = []
+    h1_queue: list[tp.Tensor] = []
+
+    h0_0, ctx_0, h1_0 = _fwd0(microbatches[0])
+    h0_queue.append(h0_0)
+    ctx_queue.append(ctx_0)
+    h1_queue.append(h1_0)
+
+    pending_b0: tuple[tp.Tensor, tp.Tensor] | None = None
+    results: list[tuple[tp.Tensor, Any]] = []
+
+    for k in range(n_micro):
+        # On k == 0, enqueue F0(1) before F1(0) so dev0 runs F0(1) alongside dev1 F1(0)+B1(0).
+        # For k >= 1, F0(k+1) is enqueued right after [B1(k), B0(k-1)] releases h0[k-1],
+        # keeping peak Stage-0 in-flight activations <= 2 while keeping dev0 saturated.
+        if k == 0 and n_micro > 1:
+            h0_1, ctx_1, h1_1 = _fwd0(microbatches[1])
+            h0_queue.append(h0_1)
+            ctx_queue.append(ctx_1)
+            h1_queue.append(h1_1)
+
+        mb_k = microbatches[k]
+        h0_k = h0_queue.pop(0)
+        ctx_k = ctx_queue.pop(0)
+        h1_k = h1_queue.pop(0)
+
+        with _amp_cm():
+            out1_k = model.forward_stage1(
+                h1_k,
+                ctx_k,
+                return_hidden=return_hidden,
+                return_mtp=return_mtp,
+            )
+            loss_k, payload_k = loss_fn(out1_k, mb_k)
+
+        results.append((loss_k.detach(), payload_k))
+
+        loss_needs_grad = bool(loss_k.requires_grad)
+        if pending_b0 is not None and loss_needs_grad:
+            h0_prev, g0_prev = pending_b0
+            pending_b0 = None
+            # Simultaneous dual-GPU backward on device_threads_[1] and [0] (GIL released).
+            tp.autograd.backward(
+                [loss_k, h0_prev],
+                [tp.ones_like(loss_k), g0_prev],
+            )
+            del h0_prev, g0_prev
+        else:
+            if pending_b0 is not None:
+                h0_prev, g0_prev = pending_b0
+                pending_b0 = None
+                with StagePlacement.device_context(dev0):
+                    tp.autograd.backward([h0_prev], [g0_prev])
+                del h0_prev, g0_prev
+            if loss_needs_grad:
+                with StagePlacement.device_context(dev1):
+                    loss_k.backward()
+
+        # Enqueue next Stage-0 forward after B0(k-1) freed activations (<= 2 in-flight).
+        next_f0 = k + 1 if k >= 1 else None
+        grad_h1 = h1_k.grad
+        if grad_h1 is not None and h0_k.requires_grad:
+            g0_k = grad_h1.detach() if same_dev else _move_async(grad_h1, dev0)
+            pending_b0 = (h0_k, g0_k)
+        else:
+            del h0_k
+
+        del h1_k, out1_k, ctx_k, loss_k, grad_h1
+
+        if next_f0 is not None and next_f0 < n_micro:
+            h0_n, ctx_n, h1_n = _fwd0(microbatches[next_f0])
+            h0_queue.append(h0_n)
+            ctx_queue.append(ctx_n)
+            h1_queue.append(h1_n)
+
+    # Cooldown: final Stage-0 backward B0(M - 1)
+    if pending_b0 is not None:
+        h0_last, g0_last = pending_b0
+        pending_b0 = None
+        with StagePlacement.device_context(dev0):
+            tp.autograd.backward([h0_last], [g0_last])
+        del h0_last, g0_last
+
+    return results
+
+
+__all__ = [
+    "PipelineRunner",
+    "StagePlacement",
+    "StageTransfer",
+    "run_two_stage_1f1b",
+    "supports_two_stage_1f1b",
+]

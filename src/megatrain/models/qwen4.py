@@ -320,10 +320,7 @@ class OffsetRMSNorm(Module):
         self.weight = nn.Parameter(tp.zeros(width, device=device, dtype=dtype))
 
     def forward(self, x):
-        xf = x.float()
-        scale = tp.rsqrt(xf.square().mean(dim=-1, keepdim=True) + self.eps)
-        gain = (1.0 + self.weight.float()).to(x.dtype)
-        return (xf * scale).to(x.dtype) * gain
+        return F.rms_norm(x, (self.weight.shape[0],), (1.0 + self.weight).to(x.dtype), self.eps)
 
 
 class _GroupedRMSNorm(Module):
@@ -433,12 +430,30 @@ def chunk_gated_delta_rule(
         S_t = exp(g_t) S_{t-1} + beta_t k_t (v_t - exp(g_t) S_{t-1}^T k_t)^T
         o_t = q_t^T S_t
 
-    evaluated a chunk at a time. The within-chunk inverse of the unit lower
-    triangular system ``(I - inner)`` is solved via bottom-up 2x2 block Schur
-    complement (``O(log2(chunk_size))`` depth, zero catastrophic matrix powers,
-    exact ``O(1)`` sub-block inverses), and all state-independent chunk
-    projections are hoisted out of the inter-chunk loop as single batched GEMMs.
+    evaluated a chunk at a time. On CUDA/DCU devices with native fused GDN kernels,
+    delegates to :func:`tensorplay.nn.modules.gated_delta.chunk_gated_delta_rule_fast`
+    (fused decay + LDS triangular inverse + C++ MFMA/Tensor-Core chunk scan with exact
+    FP32 recurrent state); on CPU or older builds, uses the exact bottom-up 2x2 block
+    Schur complement fallback.
     """
+    if getattr(q.device, "type", None) == "cuda":
+        try:
+            from tensorplay.nn.modules.gated_delta import chunk_gated_delta_rule_fast
+        except ImportError:
+            chunk_gated_delta_rule_fast = None
+        if chunk_gated_delta_rule_fast is not None:
+            return chunk_gated_delta_rule_fast(
+                q,
+                k,
+                v,
+                g,
+                beta,
+                scale=scale,
+                chunk_size=chunk_size,
+                initial_state=initial_state,
+                return_final_state=return_final_state,
+            )
+
     batch, heads, tokens, key_dim = k.shape
     value_dim = v.shape[-1]
     scale = key_dim**-0.5 if scale is None else scale
