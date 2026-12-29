@@ -14,11 +14,66 @@ from __future__ import annotations
 from typing import Any
 
 import tensorplay as tp
+import tensorplay.functional as tpF
 import tensorplay.nn as nn
 import tensorplay.nn.functional as F
 from megainfer.contracts.quant import dequantize_fp8_blockwise
 
 from .base import LoraConfig, LoRAError, LoRAState, inject_lora
+
+_NATIVE_INT4_GROUP_SIZES = frozenset((32, 64, 128, 256))
+_NATIVE_INT4_DTYPES = frozenset((tp.float32, tp.float16, tp.bfloat16))
+
+
+def _is_tracing_or_compiling(value: Any = None) -> bool:
+    compiler = getattr(tp, "compiler", None)
+    if compiler is not None and (compiler.is_compiling() or compiler.is_exporting()):
+        return True
+    if value is not None:
+        try:
+            from tensorplay.graph.proxy import Proxy
+
+            if isinstance(value, Proxy):
+                return True
+        except Exception:
+            pass
+    return False
+
+
+def _unpack_int32_nibbles(qweight: tp.Tensor, out_features: int, in_features: int) -> tp.Tensor:
+    """Unpack ``[N, K // 8]`` int32 little-endian nibbles into ``[N, K]`` int32 codes."""
+    packed_u8 = qweight.contiguous().view(tp.uint8)
+    low = packed_u8.bitwise_and(0x0F)
+    high = packed_u8.bitwise_right_shift(4)
+    return (
+        tp.stack((low, high), dim=-1).reshape(out_features, in_features).to(tp.int32).contiguous()
+    )
+
+
+class _FrozenInt4MatmulFn(tp.autograd.Function):
+    """Native fused W4A16 forward with differentiable input gradient for LoRA training."""
+
+    @staticmethod
+    def forward(
+        ctx: Any,
+        x_2d: tp.Tensor,
+        packed: tp.Tensor,
+        scale_zero: tp.Tensor,
+        group_size: int,
+        module: Any,
+    ) -> tp.Tensor:
+        ctx.module = module
+        if x_2d.device.type == "cuda":
+            return tpF._weight_int4pack_mm(x_2d, packed, group_size, scale_zero)
+        return tpF._weight_int4pack_mm_for_cpu(x_2d, packed, group_size, scale_zero)
+
+    @staticmethod
+    def backward(ctx: Any, grad_output: tp.Tensor) -> tuple[Any, ...]:
+        weight = ctx.module.dequantize(dtype=grad_output.dtype)
+        if weight.device != grad_output.device:
+            weight = weight.to(grad_output.device)
+        grad_x = tp.matmul(grad_output, weight)
+        return grad_x, None, None, None, None
 
 
 class FrozenFP8Linear(nn.Module):
@@ -105,6 +160,93 @@ class FrozenInt4Linear(nn.Module):
             self.register_buffer("zeros", zeros.detach().to(tp.float32).contiguous())
         if bias is not None:
             self.register_buffer("int4_bias", bias.detach().to(compute_dtype).contiguous())
+        self._native_int4_cache: tuple[str, Any, tuple[int, ...], tp.Tensor, tp.Tensor] | None = (
+            None
+        )
+        self._refresh_native_int4_cache(self.qweight.device, self.compute_dtype)
+
+    def _native_int4_supported(self, device: Any, dtype: Any) -> bool:
+        dev_type = getattr(device, "type", str(device))
+        if self.group_size not in _NATIVE_INT4_GROUP_SIZES:
+            return False
+        if dtype not in _NATIVE_INT4_DTYPES:
+            return False
+        if dev_type == "cuda":
+            return (self.out_features % 8) == 0 and (self.in_features % 32) == 0
+        if dev_type == "cpu":
+            return (self.out_features % 16) == 0 and (self.in_features % 2) == 0
+        return False
+
+    @staticmethod
+    def _safe_version(tensor: tp.Tensor | None) -> int:
+        if tensor is None:
+            return -1
+        try:
+            return int(tensor._version)
+        except RuntimeError:
+            return -2
+
+    def _buffer_signature(self) -> tuple[int, ...]:
+        zeros = getattr(self, "zeros", None)
+        return (
+            id(self.qweight),
+            self._safe_version(self.qweight),
+            id(self.scales),
+            self._safe_version(self.scales),
+            id(zeros) if zeros is not None else 0,
+            self._safe_version(zeros),
+        )
+
+    def _refresh_native_int4_cache(
+        self, device: Any, dtype: Any
+    ) -> tuple[tp.Tensor, tp.Tensor] | None:
+        if not self._native_int4_supported(device, dtype):
+            return None
+        if _is_tracing_or_compiling(self.qweight):
+            return None
+        dev_key = str(device)
+        sig = self._buffer_signature()
+        cached = self._native_int4_cache
+        if cached is not None and cached[0] == dev_key and cached[1] == dtype and cached[2] == sig:
+            return cached[3], cached[4]
+        with tp.no_grad():
+            qw = self.qweight if self.qweight.device == device else self.qweight.to(device)
+            codes = _unpack_int32_nibbles(qw, self.out_features, self.in_features)
+            dev_type = getattr(device, "type", str(device))
+            if dev_type == "cuda":
+                packed = tp._C._convert_weight_to_int4pack(codes, 2)
+            else:
+                packed = tp._C._convert_weight_to_int4pack_for_cpu(codes, 2)
+            scales_f32 = (
+                self.scales
+                if self.scales.device == device and self.scales.dtype == tp.float32
+                else self.scales.to(device=device, dtype=tp.float32)
+            )
+            zeros = getattr(self, "zeros", None)
+            if zeros is not None:
+                zeros_f32 = (
+                    zeros
+                    if zeros.device == device and zeros.dtype == tp.float32
+                    else zeros.to(device=device, dtype=tp.float32)
+                )
+                zero_t = ((8.0 - zeros_f32) * scales_f32).to(dtype).t().contiguous()
+            else:
+                zero_t = tp.zeros(
+                    (self.in_features // self.group_size, self.out_features),
+                    dtype=dtype,
+                    device=device,
+                )
+            scale_t = scales_f32.to(dtype).t().contiguous()
+            scale_zero = tp.stack((scale_t, zero_t), dim=-1).contiguous()
+        self._native_int4_cache = (dev_key, dtype, sig, packed, scale_zero)
+        return packed, scale_zero
+
+    def _apply(self, fn: Any, recurse: bool = True) -> FrozenInt4Linear:
+        self._native_int4_cache = None
+        result = super()._apply(fn, recurse=recurse)
+        if not _is_tracing_or_compiling(self.qweight):
+            self._refresh_native_int4_cache(self.qweight.device, self.compute_dtype)
+        return result
 
     @classmethod
     def from_linear(
@@ -158,8 +300,57 @@ class FrozenInt4Linear(nn.Module):
         return getattr(self, "int4_bias", None)
 
     def forward(self, x: tp.Tensor) -> tp.Tensor:
-        w = self.dequantize(dtype=x.dtype).to(x.device)
         b = getattr(self, "int4_bias", None)
+        if self._native_int4_supported(x.device, x.dtype):
+            dev_key = str(x.device)
+            sig = self._buffer_signature()
+            cached = self._native_int4_cache
+            pair: tuple[tp.Tensor, tp.Tensor] | None = None
+            if (
+                cached is not None
+                and cached[0] == dev_key
+                and cached[1] == x.dtype
+                and cached[2] == sig
+            ):
+                pair = (cached[3], cached[4])
+            elif not _is_tracing_or_compiling(x):
+                pair = self._refresh_native_int4_cache(x.device, x.dtype)
+
+            if pair is not None:
+                packed, scale_zero = pair
+                orig_ndim = x.ndim
+                if orig_ndim == 1:
+                    x_2d = x.unsqueeze(0)
+                elif orig_ndim == 2:
+                    x_2d = x
+                else:
+                    x_2d = x.reshape(-1, self.in_features)
+                if not x_2d.is_contiguous():
+                    x_2d = x_2d.contiguous()
+
+                if tp.is_grad_enabled() and x.requires_grad:
+                    out = _FrozenInt4MatmulFn.apply(x_2d, packed, scale_zero, self.group_size, self)
+                elif x_2d.device.type == "cuda":
+                    out = tpF._weight_int4pack_mm(x_2d, packed, self.group_size, scale_zero)
+                else:
+                    out = tpF._weight_int4pack_mm_for_cpu(x_2d, packed, self.group_size, scale_zero)
+
+                if orig_ndim == 1:
+                    out = out.squeeze(0)
+                elif orig_ndim > 2:
+                    out = out.reshape(*x.shape[:-1], self.out_features)
+                if b is not None:
+                    b_eff = (
+                        b
+                        if b.dtype == out.dtype and b.device == out.device
+                        else b.to(device=out.device, dtype=out.dtype)
+                    )
+                    out = out + b_eff
+                return out
+
+        w = self.dequantize(dtype=x.dtype)
+        if w.device != x.device:
+            w = w.to(x.device)
         return F.linear(x, w, b)
 
 
