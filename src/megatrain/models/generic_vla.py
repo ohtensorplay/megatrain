@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Differentiable VLA & World-Model training entrypoints for megaTrain.
 
-Reuses the pure-TensorPlay SSOT modules from ``megainfer.contracts.embodied_modules``
-with zero serving-runtime imports and zero duplicated model definitions.
+Reuses pure-TensorPlay modules from ``mega_models.embodied`` and specs from
+``mega_spec.embodied`` with zero serving-runtime imports.
 """
 
 from __future__ import annotations
@@ -12,7 +12,16 @@ from collections.abc import Mapping
 from typing import Any
 
 import tensorplay as tp
-from megainfer.contracts.embodied import (
+from mega_models.embodied import (
+    ActionConditionedJEPA,
+    ActionFlowExpert,
+    AsymmetricActorCritic,
+    EmpiricalNormalization,
+    LatentCEMPlanner,
+    UniversalVLAModel,
+    UniversalWorldModel,
+)
+from mega_spec.embodied import (
     ActionSpaceSpec,
     EmbodiedConfigError,
     EmbodimentNormStats,
@@ -21,15 +30,6 @@ from megainfer.contracts.embodied import (
     ProprioSpec,
     VLAGeometry,
     WorldModelGeometry,
-)
-from megainfer.contracts.embodied_modules import (
-    ActionConditionedJEPA,
-    ActionFlowExpert,
-    AsymmetricActorCritic,
-    EmpiricalNormalization,
-    LatentCEMPlanner,
-    UniversalVLAModel,
-    UniversalWorldModel,
 )
 
 from megatrain.adapters import BatchAdapter

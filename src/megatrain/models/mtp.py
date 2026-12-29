@@ -918,7 +918,7 @@ def _load_safetensors_dict(source: Path) -> dict[str, tp.Tensor]:
     out: dict[str, tp.Tensor] = {}
     for k, v in raw.items():
         if "float8" in str(v.dtype).lower():
-            from megainfer.contracts.quant import dequantize_fp8_blockwise
+            from mega_models.llm import dequantize_fp8_blockwise
 
             sc = scales.get(k)
             out[k] = dequantize_fp8_blockwise(v, sc) if sc is not None else v.float()

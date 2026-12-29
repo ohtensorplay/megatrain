@@ -8,6 +8,9 @@ import tensorplay as tp
 import tensorplay.nn as nn
 
 from megatrain.alignment import (
+    ALIGNMENT_LOSS_TYPES,
+    apo_down_loss,
+    apo_zero_loss,
     dpo_loss,
     kto_loss,
     orpo_loss,
@@ -244,7 +247,7 @@ def test_tensor_batch_right_padded_only_detection() -> None:
 
 def test_hybrid_qwen35_paired_simpo_exact_grad_parity() -> None:
     """Paired single-forward SimPO+NLL on hybrid GDN+FullAttn LoRA matches 2-pass exactly."""
-    from megainfer.contracts.geometry import CausalLMGeometry
+    from mega_spec.geometry import CausalLMGeometry
 
     from megatrain.alignment import sequence_logprobs_with_head
     from megatrain.chat_data import collate_preferences_paired
@@ -353,3 +356,200 @@ def test_hybrid_qwen35_paired_simpo_exact_grad_parity() -> None:
         got_g = dict(model.named_parameters())[name].grad
         assert got_g is not None, name
         assert tp.allclose(got_g, ref_g, atol=1e-5, rtol=1e-4), name
+
+
+def test_apo_zero_loss_gradient_signs_no_likelihood_displacement_and_zero_torch() -> None:
+    import math
+    import subprocess
+    import sys
+
+    import pytest
+
+    import megatrain
+
+    probe = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys, megatrain; "
+            "from megatrain.alignment import apo_zero_loss, apo_down_loss; "
+            "assert 'torch' not in sys.modules",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert probe.returncode == 0, f"Zero-torch probe failed: {probe.stderr}"
+    assert "apo_zero" in ALIGNMENT_LOSS_TYPES
+    assert "apo_down" in ALIGNMENT_LOSS_TYPES
+    assert megatrain.apo_zero_loss is apo_zero_loss
+    assert megatrain.apo_down_loss is apo_down_loss
+
+    # Verify across positive, zero, and negative deltas that chosen ALWAYS moves UP
+    # (dL/d_chosen < 0) and rejected ALWAYS moves DOWN (dL/d_rejected > 0) — zero
+    # Likelihood Displacement regardless of margin or negative drift.
+    chosen = tp.tensor([-10.0, -12.0, -15.0], dtype=tp.float32, requires_grad=True)
+    rejected = tp.tensor([-14.0, -12.0, -11.0], dtype=tp.float32, requires_grad=True)
+    ref_c = tp.tensor([-11.0, -12.0, -13.0], dtype=tp.float32)
+    ref_r = tp.tensor([-12.0, -12.0, -13.0], dtype=tp.float32)
+
+    beta = 0.1
+    loss, diag = apo_zero_loss(chosen, rejected, ref_c, ref_r, beta=beta)
+    expected_terms = [
+        -(1.0 / (1.0 + math.exp(-beta * (c - rc)))) + (1.0 / (1.0 + math.exp(-beta * (r - rr))))
+        for c, r, rc, rr in zip(
+            [-10.0, -12.0, -15.0],
+            [-14.0, -12.0, -11.0],
+            [-11.0, -12.0, -13.0],
+            [-12.0, -12.0, -13.0],
+            strict=True,
+        )
+    ]
+    assert math.isclose(float(loss.detach()), sum(expected_terms) / 3.0, abs_tol=1e-6)
+    expected_keys = {
+        "loss",
+        "chosen_reward",
+        "rejected_reward",
+        "reward_margin",
+        "reward_accuracy",
+        "chosen_delta",
+        "rejected_delta",
+    }
+    assert expected_keys <= set(diag)
+    assert math.isclose(float(diag["chosen_delta"]), (1.0 + 0.0 - 2.0) / 3.0, abs_tol=1e-6)
+    assert math.isclose(float(diag["rejected_delta"]), (-2.0 + 0.0 + 2.0) / 3.0, abs_tol=1e-6)
+    assert math.isclose(float(diag["reward_accuracy"]), 1.0 / 3.0, abs_tol=1e-6)
+
+    loss.backward()
+    assert chosen.grad is not None and rejected.grad is not None
+    assert all(g < 0.0 for g in chosen.grad.tolist()), f"chosen must move UP: {chosen.grad}"
+    assert all(g > 0.0 for g in rejected.grad.tolist()), f"rejected must move DOWN: {rejected.grad}"
+
+    # BF16 inputs must upcast cleanly to float32 without NaN or catastrophic cancellation.
+    c_bf16 = tp.tensor([-250.0, -180.0], dtype=tp.bfloat16, requires_grad=True)
+    r_bf16 = tp.tensor([-260.0, -175.0], dtype=tp.bfloat16, requires_grad=True)
+    rc_bf16 = tp.tensor([-252.0, -180.0], dtype=tp.bfloat16)
+    rr_bf16 = tp.tensor([-258.0, -176.0], dtype=tp.bfloat16)
+    l_bf16, _ = apo_zero_loss(c_bf16, r_bf16, rc_bf16, rr_bf16, beta=0.1)
+    assert math.isfinite(float(l_bf16.detach()))
+    l_bf16.backward()
+    assert c_bf16.grad is not None and bool(tp.isfinite(c_bf16.grad).all())
+    assert r_bf16.grad is not None and bool(tp.isfinite(r_bf16.grad).all())
+
+    with pytest.raises(ValueError, match="beta"):
+        apo_zero_loss(chosen.detach(), rejected.detach(), ref_c, ref_r, beta=0.0)
+
+
+def test_apo_down_loss_anchors_chosen_and_pushes_rejected_down() -> None:
+    import math
+
+    import pytest
+
+    beta = 0.2
+    # Case 1: At init (chosen_delta == 0, rejected_delta == 0):
+    # dL/d_chosen == 0 (anchored!), dL/d_rejected > 0 (pushes rejected DOWN!).
+    c0 = tp.tensor([-20.0], dtype=tp.float32, requires_grad=True)
+    r0 = tp.tensor([-22.0], dtype=tp.float32, requires_grad=True)
+    l0, d0 = apo_down_loss(c0, r0, tp.tensor([-20.0]), tp.tensor([-22.0]), beta=beta)
+    assert math.isclose(float(l0.detach()), 0.0, abs_tol=1e-6)
+    l0.backward()
+    assert c0.grad is not None and r0.grad is not None
+    assert math.isclose(float(c0.grad[0]), 0.0, abs_tol=1e-6)
+    assert math.isclose(float(r0.grad[0]), 0.25 * beta, abs_tol=1e-6)
+    assert {
+        "chosen_reward",
+        "rejected_reward",
+        "reward_margin",
+        "reward_accuracy",
+        "chosen_delta",
+        "rejected_delta",
+    } <= set(d0)
+
+    # Case 2: Margin holds (chosen anchored at 0, rejected already pushed down to -5):
+    # rejected still pushed DOWN, and chosen stays gently anchored (|dL/d_c| < dL/d_r? Wait:
+    # check exact derivative formula sigma'(r_w) - sigma'(r_w - r_l) and +sigma'(r_w - r_l) > 0).
+    c1 = tp.tensor([-20.0], dtype=tp.float32, requires_grad=True)
+    r1 = tp.tensor([-27.0], dtype=tp.float32, requires_grad=True)
+    l1, d1 = apo_down_loss(c1, r1, tp.tensor([-20.0]), tp.tensor([-22.0]), beta=beta)
+    expected_l1 = (1.0 / (1.0 + math.exp(0.0))) - (1.0 / (1.0 + math.exp(-beta * 5.0)))
+    assert math.isclose(float(l1.detach()), expected_l1, abs_tol=1e-6)
+    assert float(d1["reward_accuracy"]) == 1.0
+    l1.backward()
+    assert float(r1.grad[0]) > 0.0  # rejected strictly pushed DOWN
+
+    # Case 3: Chosen slipped below rejected (chosen_delta=-4, rejected_delta=-1):
+    # APO-down pulls chosen UP (grad < 0) while still pushing rejected DOWN (grad > 0).
+    c2 = tp.tensor([-24.0], dtype=tp.float32, requires_grad=True)
+    r2 = tp.tensor([-23.0], dtype=tp.float32, requires_grad=True)
+    l2, _ = apo_down_loss(c2, r2, tp.tensor([-20.0]), tp.tensor([-22.0]), beta=beta)
+    l2.backward()
+    assert float(c2.grad[0]) < 0.0
+    assert float(r2.grad[0]) > 0.0
+
+    with pytest.raises(ValueError, match="beta"):
+        apo_down_loss(c0.detach(), r0.detach(), tp.tensor([-20.0]), tp.tensor([-22.0]), beta=-0.1)
+
+
+def test_preference_step_apo_zero_and_apo_down_parity_and_trajectory() -> None:
+    import pytest
+
+    tp.manual_seed(99)
+    model = _ToyLM(vocab=16, hidden=8)
+    s1 = PreferenceSample(
+        chosen=TrainSample(token_ids=[1, 2, 3, 4, 5], loss_mask=[0, 0, 1, 1, 1]),
+        rejected=TrainSample(token_ids=[1, 2, 6, 7], loss_mask=[0, 0, 1, 1]),
+    )
+    s2 = PreferenceSample(
+        chosen=TrainSample(token_ids=[2, 3, 8, 9], loss_mask=[0, 0, 1, 1]),
+        rejected=TrainSample(token_ids=[2, 3, 10, 11, 12], loss_mask=[0, 0, 1, 1, 1]),
+    )
+    batch = collate_preferences([s1, s2])
+
+    with pytest.raises(ValueError, match="ref_chosen_logps"):
+        preference_step(model, batch, objective="apo_zero")
+
+    # Precompute frozen ref logps with zero extra model copy.
+    from megatrain.losses import TensorBatch
+
+    with tp.no_grad():
+        tb_c = TensorBatch(batch.chosen)
+        tb_r = TensorBatch(batch.rejected)
+        ref_c, _, _ = sequence_logprobs(model(tb_c.input_ids), tb_c.input_ids, tb_c.loss_mask)
+        ref_r, _, _ = sequence_logprobs(model(tb_r.input_ids), tb_r.input_ids, tb_r.loss_mask)
+
+    # Check exact parity between preference_step and explicit two-pass apo_zero / apo_down.
+    for obj, fn in (("apo_zero", apo_zero_loss), ("apo_down", apo_down_loss)):
+        l_step, d_step = preference_step(
+            model,
+            batch,
+            objective=obj,
+            beta=0.1,
+            ref_chosen_logps=ref_c,
+            ref_rejected_logps=ref_r,
+        )
+        sc, _, _ = sequence_logprobs(model(tb_c.input_ids), tb_c.input_ids, tb_c.loss_mask)
+        sr, _, _ = sequence_logprobs(model(tb_r.input_ids), tb_r.input_ids, tb_r.loss_mask)
+        l_ref, d_ref = fn(sc, sr, ref_c, ref_r, beta=0.1)
+        assert tp.allclose(l_step, l_ref, atol=1e-5, rtol=1e-5)
+        assert tp.allclose(d_step["chosen_delta"], d_ref["chosen_delta"], atol=1e-5)
+        assert tp.allclose(d_step["rejected_delta"], d_ref["rejected_delta"], atol=1e-5)
+
+    # Run a few optimizer steps with APO-zero and verify NO Likelihood Displacement:
+    # chosen_delta strictly rises (> 0) and rejected_delta strictly drops (< 0).
+    opt = tp.optim.AdamW(list(model.parameters()), lr=5e-2)
+    last_diag = {}
+    for _ in range(5):
+        opt.zero_grad()
+        loss, last_diag = preference_step(
+            model,
+            batch,
+            objective="apo_zero",
+            beta=0.1,
+            ref_chosen_logps=ref_c,
+            ref_rejected_logps=ref_r,
+        )
+        loss.backward()
+        opt.step()
+    assert float(last_diag["chosen_delta"]) > 0.0
+    assert float(last_diag["rejected_delta"]) < 0.0
+    assert float(last_diag["reward_accuracy"]) == 1.0

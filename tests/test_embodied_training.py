@@ -11,9 +11,9 @@ from pathlib import Path
 
 import pytest
 import tensorplay as tp
-from megainfer.contracts import (
+from mega_spec.diffusion import DiTGeometry
+from mega_spec.embodied import (
     ActionSpaceSpec,
-    DiTGeometry,
     EmbodiedConfigError,
     JEPAGeometry,
     ProprioSpec,

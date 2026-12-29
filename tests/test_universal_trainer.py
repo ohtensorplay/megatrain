@@ -124,9 +124,9 @@ def test_dict_batch_adapter_unet_ema_aux_and_checkpoint(tmp_path: Path) -> None:
     expected_ema1 = 0.9 * ema0 + 0.1 * w1
     assert float((ema1 - expected_ema1).abs().max().item()) < 1e-6
 
-    # Save & restore SHA-256 verified MEGA checkpoint including ema.mega
+    # Save & restore SHA-256 verified DCP checkpoint including EMA state
     ckpt_dir = trainer.save_checkpoint(tmp_path / "ckpt" / "step-1", stage="A")
-    assert (ckpt_dir / "ema.mega").exists()
+    assert (ckpt_dir / "dcp").is_dir()
 
     model2 = _tiny_unet()
     trainer2 = BaseTrainer(

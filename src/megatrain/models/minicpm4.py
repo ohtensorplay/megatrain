@@ -12,8 +12,8 @@ from pathlib import Path
 from typing import Any
 
 import tensorplay as tp
-from megainfer.contracts.geometry import CausalLMGeometry as MiniCPM4Config
-from megainfer.contracts.rotary import RotaryCache as TrainingRotary
+from mega_models.llm import RotaryCache as TrainingRotary
+from mega_spec.geometry import CausalLMGeometry as MiniCPM4Config
 
 from megatrain.models.generic_causal_lm import (
     GenericCausalLMForTraining,

@@ -27,7 +27,7 @@ from pathlib import Path
 from typing import Any
 
 import tensorplay as tp
-from megainfer.contracts.cua import CoordinateSpaceSpec, ScreenGeometry
+from mega_spec.cua import CoordinateSpaceSpec, ScreenGeometry
 
 
 @dataclasses.dataclass(frozen=True, slots=True)

@@ -17,7 +17,7 @@ import tensorplay as tp
 import tensorplay.functional as tpF
 import tensorplay.nn as nn
 import tensorplay.nn.functional as F
-from megainfer.contracts.quant import dequantize_fp8_blockwise
+from mega_models.llm import dequantize_fp8_blockwise
 
 from .base import LoraConfig, LoRAError, LoRAState, inject_lora
 

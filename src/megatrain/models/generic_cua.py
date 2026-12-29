@@ -2,9 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Differentiable Computer-Use Agent (CUA 2.0) training entrypoint for megaTrain.
 
-Reuses the Day-0 multimodal SSOT backbone (:class:`GenericMultimodalLMForTraining`)
-and pure-stdlib coordinate contracts from ``megainfer.contracts.cua`` with zero
-serving-runtime or desktop-driver imports.
+Reuses :class:`GenericMultimodalLMForTraining` and pure-stdlib coordinate
+contracts from ``mega_spec.cua`` with zero serving-runtime or desktop-driver
+imports.
 """
 
 from __future__ import annotations
@@ -14,12 +14,12 @@ from typing import Any
 
 import tensorplay as tp
 import tensorplay.nn.functional as F
-from megainfer.contracts.cua import (
+from mega_spec.cua import (
     CoordinateSpaceSpec,
     CUAAction,
     CUAActionSpaceSpec,
     CUAConfigError,
-    CUADeploymentParityBundle,
+    CUADeploymentVerificationBundle,
     CUASafetyPolicy,
     CUAToolProfile,
     ScreenGeometry,
@@ -94,7 +94,7 @@ __all__ = [
     "CUAAction",
     "CUAActionSpaceSpec",
     "CUAConfigError",
-    "CUADeploymentParityBundle",
+    "CUADeploymentVerificationBundle",
     "CUASafetyPolicy",
     "CUAToolProfile",
     "CoordinateSpaceSpec",

@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Differentiable General Physics & Neural Operator training entrypoints for megaTrain.
 
-Reuses the pure-TensorPlay SSOT modules from ``megainfer.contracts.physics_modules``
-with zero serving-runtime imports and zero duplicated model definitions.
+Reuses pure-TensorPlay modules from ``mega_models.physics`` and specs from
+``mega_spec.physics`` with zero serving-runtime imports.
 """
 
 from __future__ import annotations
@@ -12,17 +12,17 @@ from collections.abc import Mapping
 from typing import Any
 
 import tensorplay as tp
-from megainfer.contracts.physics import (
+from mega_models.physics import (
+    PhysicsAttentionBlock,
+    PhysicsGroundedWorldModel,
+    UniversalNeuralOperator,
+)
+from mega_spec.physics import (
     NeuralOperatorGeometry,
     PhysicalFieldSpec,
     PhysicsConfigError,
     PhysicsNormStats,
     PhysicsWorldModelGeometry,
-)
-from megainfer.contracts.physics_modules import (
-    PhysicsAttentionBlock,
-    PhysicsGroundedWorldModel,
-    UniversalNeuralOperator,
 )
 
 from megatrain.adapters import BatchAdapter

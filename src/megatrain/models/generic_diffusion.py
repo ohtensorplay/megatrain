@@ -2,27 +2,27 @@
 # SPDX-License-Identifier: Apache-2.0
 """Differentiable Diffusion (DiT / dLLM) & Talking Avatar training entrypoints.
 
-Reuses the pure-TensorPlay SSOT modules from ``megainfer.contracts.diffusion_modules``
-with zero serving-runtime imports and zero code duplication.
+Reuses the pure-TensorPlay modules from ``mega_models.diffusion`` and specs
+from ``mega_spec.diffusion`` with zero serving-runtime imports.
 """
 
 from __future__ import annotations
 
-from megainfer.contracts.diffusion import (
-    AutoencoderKLGeometry,
-    AvatarGeometry,
-    BlockDiffusionLMGeometry,
-    DiffusionSchedulerSpec,
-    DiTGeometry,
-    UNet2DGeometry,
-)
-from megainfer.contracts.diffusion_modules import (
+from mega_models.diffusion import (
     AvatarFlowModel,
     UnifiedDiffusionScheduler,
     UniversalAutoencoderKL,
     UniversalBlockDiffusionLM,
     UniversalDiTModel,
     UniversalUNet2D,
+)
+from mega_spec.diffusion import (
+    AutoencoderKLGeometry,
+    AvatarGeometry,
+    BlockDiffusionLMGeometry,
+    DiffusionSchedulerSpec,
+    DiTGeometry,
+    UNet2DGeometry,
 )
 
 GenericDiTForTraining = UniversalDiTModel

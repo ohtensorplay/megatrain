@@ -10,7 +10,15 @@ in the RL layer that depends on this package (e.g. megaRL).
 
 from .adapters import AuxModuleSpec, BatchAdapter, DictBatchAdapter, EMAHelper
 from .batch import TrainBatch, TrainSample, collate, pack_samples, slice_batch
+from .checkpoint import (
+    DCP_FORMAT_VERSION,
+    export_hf_safetensors,
+    load_dcp_checkpoint,
+    load_hf_safetensors,
+    save_dcp_checkpoint,
+)
 from .config import TrainerConfig
+from .executor import MicroBatchItem, StepExecutor, StepMetrics
 from .kl import KL_ESTIMATORS, approx_kl
 from .losses import (
     LOSS_TYPES,
@@ -22,13 +30,29 @@ from .losses import (
     token_logprobs,
 )
 from .moe import ExpertMLP, MoE, expert_sharded_parameter_names
-from .pipeline import PipelineRunner, StagePlacement, StageTransfer
+from .parallel import ParallelContext, ParallelPlan, apply_parallel_plan
+from .pipeline import (
+    PipelineRunner,
+    StagePlacement,
+    StageTransfer,
+    run_two_stage_1f1b,
+    supports_two_stage_1f1b,
+)
 from .stateless_adam import StatelessAdam
-from .trainer import BaseTrainer
+from .trainer import BaseTrainer, TrainRuntime
+from .vision import (
+    VisionBatch,
+    VisionBatchAdapter,
+    build_vision_model,
+    vision_classification_loss,
+    vision_forward,
+)
 
 _ALIGNMENT_EXPORTS = frozenset(
     {
         "ALIGNMENT_LOSS_TYPES",
+        "apo_down_loss",
+        "apo_zero_loss",
         "dpo_loss",
         "kto_loss",
         "orpo_loss",
@@ -114,27 +138,40 @@ __all__ = [
     "AuxModuleSpec",
     "BaseTrainer",
     "BatchAdapter",
+    "DCP_FORMAT_VERSION",
     "DictBatchAdapter",
     "EMAHelper",
     "ExpertMLP",
     "KL_ESTIMATORS",
     "KTOSample",
     "LOSS_TYPES",
+    "MicroBatchItem",
     "MoE",
+    "ParallelContext",
+    "ParallelPlan",
     "PipelineRunner",
     "PreferenceBatch",
     "PreferenceSample",
     "StagePlacement",
     "StageTransfer",
     "StatelessAdam",
+    "StepExecutor",
+    "StepMetrics",
     "TensorBatch",
     "TrainBatch",
+    "TrainRuntime",
     "TrainSample",
     "TrainerConfig",
     "TrainingBlackBoxVerifier",
     "TrainingRecipeSpace",
     "TrainingSearchSession",
+    "VisionBatch",
+    "VisionBatchAdapter",
+    "apo_down_loss",
+    "apo_zero_loss",
+    "apply_parallel_plan",
     "approx_kl",
+    "build_vision_model",
     "check_gpu_quiet",
     "collate",
     "collate_preferences",
@@ -146,13 +183,18 @@ __all__ = [
     "encode_chat_sample",
     "encode_preference_sample",
     "expert_sharded_parameter_names",
+    "export_hf_safetensors",
     "kto_loss",
     "load_chat_samples",
+    "load_dcp_checkpoint",
+    "load_hf_safetensors",
     "load_locked_trainer_config",
     "mtp_sft_loss",
     "orpo_loss",
     "pack_samples",
     "preference_step",
+    "run_two_stage_1f1b",
+    "save_dcp_checkpoint",
     "sequence_logprobs",
     "sequence_logprobs_with_head",
     "sft_loss",
@@ -160,6 +202,9 @@ __all__ = [
     "sft_loss_with_head",
     "simpo_loss",
     "slice_batch",
+    "supports_two_stage_1f1b",
     "token_logprobs",
     "verify_inference_token_parity",
+    "vision_classification_loss",
+    "vision_forward",
 ]

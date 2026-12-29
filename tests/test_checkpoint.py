@@ -1,11 +1,11 @@
 # Copyright 2026 TensorPlay Authors
 # SPDX-License-Identifier: Apache-2.0
-"""Checkpoint integrity, generic sidecars and downstream RL fields."""
+"""DCP checkpoint integrity, generic sidecars, HF safetensors I/O, and RL artifacts."""
 
+import json
 import math
 
 import pytest
-import tensorplay as tp
 
 from megatrain import BaseTrainer, TrainerConfig, TrainSample, collate
 from megatrain.trainer import MANIFEST
@@ -28,7 +28,12 @@ def test_checkpoint_roundtrip_preserves_weights_step_and_fields(tmp_path, policy
         reward_stats={"mean": 0.5},
     )
     assert path.exists()
+    assert (path / "dcp").is_dir()
     assert (tmp_path / "LATEST").read_text() == "step-1"
+
+    manifest = json.loads((path / MANIFEST).read_text())
+    assert manifest["format"] == 3
+    assert manifest["backend"] == "dcp"
 
     trained = trainer.policy.head.weight.detach().clone()
     fresh = make_trainer(TinyPolicy(), checkpoint_dir=str(tmp_path))
@@ -43,7 +48,9 @@ def test_checkpoint_roundtrip_preserves_weights_step_and_fields(tmp_path, policy
 def test_checkpoint_detects_corruption(tmp_path, policy):
     trainer = make_trainer(policy)
     path = trainer.save_checkpoint(tmp_path / "v1")
-    (path / "model.mega").write_bytes(b"corrupted")
+    dcp_files = sorted((path / "dcp").glob("*.mega"))
+    assert dcp_files
+    dcp_files[0].write_bytes(b"corrupted")
     with pytest.raises(ValueError, match="checksum mismatch"):
         make_trainer(TinyPolicy()).load_checkpoint(path)
 
@@ -61,35 +68,45 @@ def test_checkpoint_pruning_and_idempotent_save(tmp_path, policy):
     assert (tmp_path / "v2" / MANIFEST).exists()
 
 
+def test_hf_safetensors_bidirectional_io(tmp_path, policy):
+    trainer = make_trainer(policy)
+    batch = collate([TrainSample([1, 2, 3, 4], [0, 0, 1, 1])])
+    trainer.train_step(batch)
+    trained = trainer.policy.head.weight.detach().clone()
+
+    exported = trainer.export_hf_safetensors(tmp_path / "hf_out")
+    assert exported.is_file()
+
+    fresh = make_trainer(TinyPolicy())
+    fresh.load_hf_safetensors(tmp_path / "hf_out")
+    assert float((fresh.policy.head.weight.detach() - trained).abs().max()) == pytest.approx(0.0)
+
+
 class ArtifactTrainer(BaseTrainer):
-    """Downstream RL trainer stand-in: a critic checkpointed with the policy."""
+    """Downstream RL trainer stand-in: a critic checkpointed with the policy via DCP."""
 
     def __init__(self, policy, config, critic):
         super().__init__(policy, config)
         self.critic = critic
-        self.restored = None
 
     def checkpoint_artifacts(self):
-        return {"value.mega": self.critic.state_dict()}
+        return {"value": self.critic.state_dict()}
 
-    def load_checkpoint_artifacts(self, root, files):
-        assert "value.mega" in files
-        self.critic.load_state_dict(tp.load(root / "value.mega"))
+    def load_checkpoint_artifacts(self, artifacts):
+        assert "value" in artifacts
+        self.critic.load_state_dict(artifacts["value"])
 
 
 def test_checkpoint_artifacts_are_hashed_and_restored(tmp_path):
-    from .conftest import TinyPolicy
-
     critic = TinyPolicy()
     trainer = ArtifactTrainer(TinyPolicy(), TrainerConfig(), critic)
     batch = collate([TrainSample([1, 2, 3, 4], [0, 0, 1, 1])])
     trainer.train_step(batch)
     path = trainer.save_checkpoint(tmp_path / "v1", version=1)
-    assert (path / "value.mega").exists()
-    import json
 
     manifest = json.loads((path / MANIFEST).read_text())
-    assert "value.mega" in manifest["files"]
+    assert "value" in manifest["artifact_layouts"]
+    assert manifest["dcp_files"]
 
     fresh_critic = TinyPolicy()
     fresh = ArtifactTrainer(TinyPolicy(), TrainerConfig(), fresh_critic)

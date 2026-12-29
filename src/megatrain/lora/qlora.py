@@ -12,7 +12,7 @@ The NF4 codebook and double-quantization scheme mirror the vendored reference
 in ``tensorplay-main/third_party/torchao/.../nf4/nf4_tensor.py``: codes are
 packed two per byte (high nibble first), scales are quantized to int8 with one
 floating-point factor per scaler block.  Everything is implemented with
-TensorPlay operations only; no PyTorch / PEFT / bitsandbytes is involved.
+TensorPlay operations only; no external quantization wrapper is involved.
 """
 
 from __future__ import annotations
@@ -272,39 +272,16 @@ class NF4Linear(nn.Module):
         return getattr(self, "nf4_bias", None)
 
     def forward(self, x: Any) -> Any:
-        # Prefer the fused CUDA NF4 kernel in eager CUDA execution; use pure
-        # TensorPlay dequantize+linear during graph capture / compilation or on
-        # non-CUDA backends so compiled graphs never alias shared scratch storage.
-        nf4_linear_scratch = None
-        if not _is_tracing_or_compiling(x) and getattr(x.device, "type", str(x.device)) == "cuda":
-            try:
-                from megainfer.kernels.nf4_gemm import nf4_linear_scratch
-            except ImportError:
-                nf4_linear_scratch = None
+        # Dequantize via Layer 0 ``tensorplay.ops.mega.dequantize_nf4`` and
+        # run standard ``F.linear`` (zero serving-runtime coupling; works across
+        # CUDA, NPU, MUSA, MetaX, CPU, and compiled graphs).
+        from tensorplay.ops.mega import dequantize_nf4 as _mega_dequantize_nf4
 
-        if nf4_linear_scratch is None:
-            weight = dequantize_nf4(self.state(), dtype=x.dtype, codebook=self.nf4_codebook)
-            if weight.device != x.device:
-                weight = weight.to(x.device)
-            bias = getattr(self, "nf4_bias", None)
-            return tp.nn.functional.linear(x, weight, bias)
-
-        leading = tuple(x.shape[:-1])
-        flat = x.reshape(-1, x.shape[-1]).contiguous()
-        out = nf4_linear_scratch(
-            flat,
-            self.nf4_packed,
-            self.nf4_scalers,
-            self.nf4_factor,
-            self.nf4_mean,
-            self.nf4_codebook,
-            block=self.block_size,
-            sb=self.scaler_block_size,
-            double_quant=self.double_quant,
-        ).reshape(*leading, self.out_features)
-        if hasattr(self, "nf4_bias"):
-            out = out + self.nf4_bias
-        return out
+        weight = _mega_dequantize_nf4(self.state(), dtype=x.dtype, codebook=self.nf4_codebook)
+        if weight.device != x.device:
+            weight = weight.to(x.device)
+        bias = getattr(self, "nf4_bias", None)
+        return tp.nn.functional.linear(x, weight, bias)
 
 
 def inject_qlora(model: nn.Module, config: QLoRAConfig | None = None) -> LoRAState:

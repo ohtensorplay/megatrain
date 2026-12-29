@@ -11,12 +11,12 @@ from pathlib import Path
 import pytest
 import tensorplay as tp
 import tensorplay.nn as nn
-from megainfer.contracts.search import (
+from tp_observability import MetricRegistry
+from tp_observability.search import (
     EvidenceError,
     SearchContractError,
     VerificationGate,
 )
-from tp_observability import MetricRegistry
 
 from megatrain import (
     TrainerConfig,

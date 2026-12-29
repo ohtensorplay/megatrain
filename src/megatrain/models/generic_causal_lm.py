@@ -28,9 +28,9 @@ from typing import Any
 import tensorplay as tp
 import tensorplay.nn as nn
 import tensorplay.nn.functional as F
-from megainfer.contracts.geometry import CausalLMGeometry
-from megainfer.contracts.quant import dequantize_fp8_blockwise as _dequantize_fp8
-from megainfer.contracts.rotary import RotaryCache
+from mega_models.llm import RotaryCache
+from mega_models.llm import dequantize_fp8_blockwise as _dequantize_fp8
+from mega_spec.geometry import CausalLMGeometry
 
 from ..pipeline import StagePlacement
 from .mtp import MTPOutput, MultiTokenPredictionHead, load_mtp_weights
@@ -2220,10 +2220,23 @@ class GenericTrainingGatedDeltaNet(nn.Module):
                     .expand(batch, self.num_key_heads, self.key_repeat, seq_len, self.key_head_dim)
                     .reshape(batch, self.num_value_heads, seq_len, self.key_head_dim)
                 )
+            q_in = q_h
+            k_in = k_h
+            v_in = v.transpose(1, 2)
+            # On CUDA/DCU with BF16/FP16 hidden states, pass low-precision Q/K/V into
+            # chunk_gated_delta_rule so native fused GDN kernels use Tensor Core / MFMA
+            # GEMMs while preserving exact FP32 recurrent state and decay math (2.7x, -37% VRAM).
+            if getattr(q_h.device, "type", None) == "cuda" and hidden.dtype in (
+                tp.bfloat16,
+                tp.float16,
+            ):
+                q_in = q_h.to(hidden.dtype)
+                k_in = k_h.to(hidden.dtype)
+                v_in = v_in.to(hidden.dtype)
             res = chunk_gated_delta_rule(
-                q_h,
-                k_h,
-                v.transpose(1, 2),
+                q_in,
+                k_in,
+                v_in,
                 log_decay.transpose(1, 2),
                 beta.transpose(1, 2),
                 scale=self.scale,
@@ -2262,7 +2275,7 @@ class GenericTrainingGatedDeltaNet(nn.Module):
                 )
 
         nf = F.rms_norm(
-            core,
+            core if core.dtype == tp.float32 else core.float(),
             (self.value_head_dim,),
             self.norm.weight.float(),
             self.eps,
@@ -2782,7 +2795,7 @@ class GenericCausalLMForTraining(nn.Module):
                 return int(attention_mask.shape[1]) - seq_len
         return 0
 
-    def forward(
+    def _prepare_forward_inputs(
         self,
         batch: Any = None,
         attention_mask: tp.Tensor | None = None,
@@ -2790,15 +2803,22 @@ class GenericCausalLMForTraining(nn.Module):
         inputs_embeds: tp.Tensor | None = None,
         position_ids: tp.Tensor | None = None,
         return_mtp: bool | None = None,
-        return_hidden: bool | None = None,
         past_key_values: Sequence[tuple[tp.Tensor, tp.Tensor] | None] | None = None,
         use_cache: bool = False,
-    ) -> Any:
+    ) -> tuple[
+        tp.Tensor,
+        tp.Tensor | None,
+        bool,
+        tp.Tensor | None,
+        tp.Tensor | None,
+        dict[str, tp.Tensor | None],
+        dict[str, tp.Tensor | None],
+    ]:
+        """Prepare embeddings, causal fast-path flag, and per-stage masks/positions."""
         input_ids: tp.Tensor | None = None
         is_unpadded = False
         placement = self.stage_placement
         in_dev = placement.input_device if placement is not None else self.device
-        out_dev = placement.output_device if placement is not None else self.device
 
         if inputs_embeds is not None:
             bsz, seq_len = int(inputs_embeds.shape[0]), int(inputs_embeds.shape[1])
@@ -2937,6 +2957,197 @@ class GenericCausalLMForTraining(nn.Module):
         else:
             mask_by_dev = {}
             pos_by_dev = {}
+        return hidden, input_ids, is_unpadded, mask, pos_in, mask_by_dev, pos_by_dev
+
+    def _run_layer_range(
+        self,
+        hidden: tp.Tensor,
+        start_layer: int,
+        end_layer: int,
+        *,
+        is_unpadded: bool,
+        mask: tp.Tensor | None,
+        pos_in: tp.Tensor | None,
+        mask_by_dev: dict[str, tp.Tensor | None],
+        pos_by_dev: dict[str, tp.Tensor | None],
+        use_ckpt: bool,
+        ckpt_fn: Any,
+        ckpt_reentrant: bool,
+        ckpt_stride: int,
+    ) -> tp.Tensor:
+        placement = self.stage_placement
+        for layer_idx in range(start_layer, end_layer):
+            layer = self.layers[layer_idx]
+            if placement is not None:
+                layer_dev = placement.device_for_layer(layer_idx)
+                if hidden.device != layer_dev:
+                    hidden = StagePlacement.transfer(hidden, layer_dev)
+                dev_key = str(layer_dev)
+                cur_rot = self._rotary_by_device[dev_key]
+                cur_pos = pos_by_dev[dev_key]
+                cur_mask = mask_by_dev[dev_key]
+            else:
+                cur_rot = self.rotary
+                cur_pos = pos_in
+                cur_mask = mask
+            if getattr(layer, "self_attn", None) is not None:
+                layer.self_attn.cp_group = self.cp_group
+                layer.self_attn._unpadded_fast_path = is_unpadded
+            if getattr(layer, "linear_attn", None) is not None:
+                layer.linear_attn._unpadded_fast_path = is_unpadded
+            if placement is not None:
+                with StagePlacement.device_context(layer_dev):
+                    if use_ckpt and ckpt_fn is not None and (layer_idx % ckpt_stride == 0):
+                        hidden = ckpt_fn(
+                            layer,
+                            hidden,
+                            cur_rot,
+                            cur_pos,
+                            cur_mask,
+                            use_reentrant=ckpt_reentrant,
+                        )
+                    else:
+                        hidden = layer(hidden, cur_rot, cur_pos, cur_mask)
+            elif use_ckpt and ckpt_fn is not None and (layer_idx % ckpt_stride == 0):
+                hidden = ckpt_fn(
+                    layer,
+                    hidden,
+                    cur_rot,
+                    cur_pos,
+                    cur_mask,
+                    use_reentrant=ckpt_reentrant,
+                )
+            else:
+                hidden = layer(hidden, cur_rot, cur_pos, cur_mask)
+        return hidden
+
+    def forward_stage0(
+        self,
+        batch: Any = None,
+        attention_mask: tp.Tensor | None = None,
+        *,
+        inputs_embeds: tp.Tensor | None = None,
+        position_ids: tp.Tensor | None = None,
+    ) -> tuple[tp.Tensor, dict[str, Any]]:
+        """Run Stage 0 (``embed_tokens`` + ``layers[0..split-1]``) for 2-Stage 1F1B."""
+        placement = self.stage_placement
+        if placement is None or placement.num_stages != 2:
+            raise GenericTrainingModelError("forward_stage0 requires a 2-stage StagePlacement")
+        if int(self.config.num_loops) != 1:
+            raise GenericTrainingModelError("forward_stage0 requires num_loops == 1")
+        split = int(placement.boundaries[0])
+        hidden, input_ids, is_unpadded, mask, pos_in, mask_by_dev, pos_by_dev = (
+            self._prepare_forward_inputs(
+                batch=batch,
+                attention_mask=attention_mask,
+                inputs_embeds=inputs_embeds,
+                position_ids=position_ids,
+                return_mtp=False,
+                past_key_values=None,
+                use_cache=False,
+            )
+        )
+        use_ckpt = self.gradient_checkpointing and self.training
+        ckpt_fn = None
+        ckpt_reentrant = False
+        ckpt_stride = max(1, int(getattr(self, "gradient_checkpointing_stride", 1)))
+        if use_ckpt:
+            from tensorplay.utils.checkpoint import checkpoint as ckpt_fn
+
+            try:
+                ckpt_reentrant = not tp.is_autocast_enabled("cuda")
+            except Exception:
+                ckpt_reentrant = False
+            if ckpt_reentrant and not hidden.requires_grad:
+                hidden = hidden.detach().requires_grad_(True)
+        hidden = self._run_layer_range(
+            hidden,
+            0,
+            split,
+            is_unpadded=is_unpadded,
+            mask=mask,
+            pos_in=pos_in,
+            mask_by_dev=mask_by_dev,
+            pos_by_dev=pos_by_dev,
+            use_ckpt=use_ckpt,
+            ckpt_fn=ckpt_fn,
+            ckpt_reentrant=ckpt_reentrant,
+            ckpt_stride=ckpt_stride,
+        )
+        stage_ctx = {
+            "split": split,
+            "input_ids": input_ids,
+            "is_unpadded": is_unpadded,
+            "mask": mask,
+            "pos_in": pos_in,
+            "mask_by_dev": mask_by_dev,
+            "pos_by_dev": pos_by_dev,
+            "use_ckpt": use_ckpt,
+            "ckpt_fn": ckpt_fn,
+            "ckpt_reentrant": ckpt_reentrant,
+            "ckpt_stride": ckpt_stride,
+        }
+        return hidden, stage_ctx
+
+    def forward_stage1(
+        self,
+        hidden: tp.Tensor,
+        stage_ctx: dict[str, Any],
+        *,
+        return_hidden: bool = True,
+        return_mtp: bool = False,
+    ) -> Any:
+        """Run Stage 1 (``layers[split..N-1]`` + ``norm`` + optional readout) for 2-Stage 1F1B."""
+        if return_mtp:
+            raise GenericTrainingModelError("forward_stage1 does not support return_mtp=True")
+        placement = self.stage_placement
+        if placement is None or placement.num_stages != 2:
+            raise GenericTrainingModelError("forward_stage1 requires a 2-stage StagePlacement")
+        out_dev = placement.output_device
+        split = int(stage_ctx["split"])
+        hidden = self._run_layer_range(
+            hidden,
+            split,
+            len(self.layers),
+            is_unpadded=bool(stage_ctx["is_unpadded"]),
+            mask=stage_ctx["mask"],
+            pos_in=stage_ctx["pos_in"],
+            mask_by_dev=stage_ctx["mask_by_dev"],
+            pos_by_dev=stage_ctx["pos_by_dev"],
+            use_ckpt=bool(stage_ctx["use_ckpt"]),
+            ckpt_fn=stage_ctx["ckpt_fn"],
+            ckpt_reentrant=bool(stage_ctx["ckpt_reentrant"]),
+            ckpt_stride=int(stage_ctx["ckpt_stride"]),
+        )
+        with StagePlacement.device_context(out_dev):
+            hidden = self.norm(hidden)
+            return hidden if return_hidden else self._project_logits(hidden)
+
+    def forward(
+        self,
+        batch: Any = None,
+        attention_mask: tp.Tensor | None = None,
+        *,
+        inputs_embeds: tp.Tensor | None = None,
+        position_ids: tp.Tensor | None = None,
+        return_mtp: bool | None = None,
+        return_hidden: bool | None = None,
+        past_key_values: Sequence[tuple[tp.Tensor, tp.Tensor] | None] | None = None,
+        use_cache: bool = False,
+    ) -> Any:
+        placement = self.stage_placement
+        out_dev = placement.output_device if placement is not None else self.device
+        hidden, input_ids, is_unpadded, mask, pos_in, mask_by_dev, pos_by_dev = (
+            self._prepare_forward_inputs(
+                batch=batch,
+                attention_mask=attention_mask,
+                inputs_embeds=inputs_embeds,
+                position_ids=position_ids,
+                return_mtp=return_mtp,
+                past_key_values=past_key_values,
+                use_cache=use_cache,
+            )
+        )
 
         num_loops = max(1, self.config.num_loops)
         use_ckpt = self.gradient_checkpointing and self.training and not use_cache

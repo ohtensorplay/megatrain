@@ -8,7 +8,7 @@ keeping production training runs 100% deterministic (zero online autotuning):
 1. :class:`TrainingRecipeSpace` declares the typed, constraint-checked search
    space over :class:`megatrain.TrainerConfig` knobs.
 2. :class:`TrainingBlackBoxVerifier` executes real :class:`megatrain.BaseTrainer`
-   steps from identical initial weights, checks numerical parity, memory limits,
+   steps from identical initial weights, checks numerical equivalence, memory limits,
    and optional GPU quietness, and emits signed :class:`TrialEvidence` records.
 3. :class:`TrainingSearchSession` maintains an append-only
    :class:`EvidenceLedger` (``trials.jsonl``), projects live metrics into
@@ -17,9 +17,9 @@ keeping production training runs 100% deterministic (zero online autotuning):
 4. :func:`load_locked_trainer_config` verifies and loads a sealed evidence lock
    deterministically in production with zero online search.
 
-Isolation boundary: imports only pure ``megainfer.contracts.search`` (never
-``megainfer.runtime``, ``megainfer.kernels``, ``megainfer.gateway``, or
-``triton``).
+Isolation boundary: delegates search space, verification gates, append-only
+trial ledgers, and cryptographic evidence locking directly to
+``tp_observability.search`` with zero serving-runtime imports.
 """
 
 from __future__ import annotations
@@ -28,11 +28,9 @@ import argparse
 import contextlib
 import copy
 import dataclasses
-import itertools
 import json
 import math
 import platform
-import random
 import subprocess
 import time
 from collections.abc import Callable, Mapping, Sequence
@@ -40,10 +38,10 @@ from pathlib import Path
 from typing import Any
 
 import tensorplay as tp
-from megainfer.contracts.search import (
+from tp_observability.search import (
     EvidenceError,
     EvidenceLedger,
-    EvidenceLockEntry,
+    EvidenceSearch,
     GateCheck,
     HardwareTarget,
     OptimizationEvidenceLock,
@@ -53,6 +51,9 @@ from megainfer.contracts.search import (
     TrialEvidence,
     VerificationGate,
     canonical_digest,
+    enumerate_space_candidates,
+    load_locked_entry,
+    seal_evidence_lock,
 )
 
 from .batch import TrainBatch
@@ -228,23 +229,10 @@ class TrainingRecipeSpace:
             dims.extend(
                 [
                     SearchDimension(
-                        "parallel",
-                        "categorical",
-                        choices=("ddp", "fsdp", "fsdp-blocks"),
-                        default="ddp",
-                        description="Multi-GPU parallel strategy",
-                    ),
-                    SearchDimension(
-                        "zero_optimizer",
+                        "gradient_checkpointing",
                         "bool",
                         default=False,
-                        description="Enable ZeRO-1 optimizer state sharding",
-                    ),
-                    SearchDimension(
-                        "sparse_grad_embeddings",
-                        "bool",
-                        default=False,
-                        description="Row-wise sparse embedding gradient reduction",
+                        description="Enable activation checkpointing on multi-GPU runs",
                     ),
                 ]
             )
@@ -291,24 +279,7 @@ class TrainingRecipeSpace:
         return dataclasses.replace(base_config, **resolved)
 
     def enumerate_valid(self, *, limit: int = 64) -> list[dict[str, Any]]:
-        names = [dim.name for dim in self.spec.dimensions]
-        value_lists = [dim.discrete_values() for dim in self.spec.dimensions]
-        valid: list[dict[str, Any]] = []
-        seen: set[str] = set()
-        for combo in itertools.product(*value_lists):
-            raw = dict(zip(names, combo, strict=True))
-            try:
-                resolved = self.validate_params(raw)
-            except SearchContractError:
-                continue
-            digest = self.spec.candidate_digest(resolved)
-            if digest in seen:
-                continue
-            seen.add(digest)
-            valid.append(resolved)
-            if len(valid) >= limit:
-                break
-        return valid
+        return enumerate_space_candidates(self.spec, constraint_fn=self.is_valid, limit=limit)
 
 
 def _snapshot_state_dict(model: Any) -> dict[str, tp.Tensor]:
@@ -510,7 +481,7 @@ class TrainingBlackBoxVerifier:
 
 
 class TrainingSearchSession:
-    """Agent-driven offline optimization controller backed by ``EvidenceLedger``."""
+    """Agent-driven offline optimization controller delegating to ``EvidenceSearch``."""
 
     def __init__(
         self,
@@ -520,34 +491,37 @@ class TrainingSearchSession:
         registry: Any | None = None,
     ) -> None:
         self.work_dir = Path(work_dir)
-        self.work_dir.mkdir(parents=True, exist_ok=True)
         self.verifier = verifier
-        self.ledger = EvidenceLedger(self.work_dir / "trials.jsonl", registry=registry)
-        self._write_space_metadata()
 
-    def _write_space_metadata(self) -> None:
-        meta = {
-            "gate": self.verifier.gate.to_dict(),
-            "hardware": self.verifier.hardware.to_dict(),
-            "model_digest": self.verifier.model_digest,
-            "space": self.verifier.space.spec.to_dict(),
-            "space_digest": self.verifier.space.space_digest,
-            "workload_signature": self.verifier.workload_signature,
-        }
-        (self.work_dir / "space.json").write_text(
-            json.dumps(meta, ensure_ascii=False, sort_keys=True, indent=2) + "\n",
-            encoding="utf-8",
+        def _eval_adapter(
+            params: Mapping[str, Any],
+            candidate_id: str,
+            proposer: str,
+            parent_id: str,
+            rationale: str,
+            baseline: TrialEvidence | None,
+        ) -> TrialEvidence:
+            return verifier.evaluate(
+                params,
+                candidate_id=candidate_id,
+                proposer=proposer,
+                parent_id=parent_id,
+                rationale=rationale,
+                baseline=baseline,
+            )
+
+        self._session = EvidenceSearch(
+            work_dir=self.work_dir,
+            space=verifier.space.spec,
+            hardware=verifier.hardware,
+            model_digest=verifier.model_digest,
+            workload_signature=verifier.workload_signature,
+            evaluator=_eval_adapter,
+            gate=verifier.gate,
+            constraint_fn=verifier.space.is_valid,
+            registry=registry,
         )
-
-    def _tried_digests(self) -> set[str]:
-        tried: set[str] = set()
-        for rec in self.ledger.records:
-            with contextlib.suppress(SearchContractError):
-                tried.add(self.verifier.space.spec.candidate_digest(rec.params))
-        return tried
-
-    def _next_candidate_id(self, prefix: str = "trial") -> str:
-        return f"{prefix}-{len(self.ledger.records):04d}"
+        self.ledger = self._session.ledger
 
     def record_baseline(
         self,
@@ -555,20 +529,7 @@ class TrainingSearchSession:
         *,
         rationale: str = "reference baseline",
     ) -> TrialEvidence:
-        existing = self.ledger.baseline()
-        if existing is not None:
-            return existing
-        base_params = (
-            dict(params) if params is not None else self.verifier.space.spec.default_params()
-        )
-        trial = self.verifier.evaluate(
-            base_params,
-            candidate_id="baseline-0000",
-            proposer="baseline",
-            rationale=rationale,
-            baseline=None,
-        )
-        return self.ledger.append(trial)
+        return self._session.record_baseline(params=params, rationale=rationale)
 
     def evaluate_candidate(
         self,
@@ -579,17 +540,13 @@ class TrainingSearchSession:
         parent_id: str = "",
         rationale: str = "",
     ) -> TrialEvidence:
-        baseline = self.ledger.baseline()
-        cid = candidate_id or self._next_candidate_id(proposer)
-        trial = self.verifier.evaluate(
+        return self._session.evaluate_candidate(
             params,
-            candidate_id=cid,
+            candidate_id=candidate_id,
             proposer=proposer,
-            parent_id=parent_id or (baseline.candidate_id if baseline is not None else ""),
+            parent_id=parent_id,
             rationale=rationale,
-            baseline=baseline,
         )
-        return self.ledger.append(trial)
 
     def propose_next(
         self,
@@ -600,19 +557,9 @@ class TrainingSearchSession:
         pool_limit: int = 128,
     ) -> list[dict[str, Any]]:
         """Propose untried valid parameter dictionaries from the search space."""
-
-        tried = self._tried_digests()
-        pool = [
-            cand
-            for cand in self.verifier.space.enumerate_valid(limit=pool_limit)
-            if self.verifier.space.spec.candidate_digest(cand) not in tried
-        ]
-        if strategy == "random":
-            rng = random.Random(seed + len(self.ledger.records))
-            rng.shuffle(pool)
-        elif strategy != "grid":
-            raise ValueError(f"unsupported proposal strategy: {strategy!r}")
-        return pool[: max(count, 0)]
+        return self._session.propose_next(
+            strategy=strategy, count=count, seed=seed, pool_limit=pool_limit
+        )
 
     def agent_feedback(
         self,
@@ -622,35 +569,18 @@ class TrainingSearchSession:
         suggest_count: int = 3,
     ) -> dict[str, Any]:
         """Return a token-budgeted structured feedback payload for an Agent turn."""
-
-        summary = self.ledger.summarize_for_agent(max_top_k=max_top_k, max_failures=max_failures)
-        summary["hardware_fingerprint"] = self.verifier.hardware.fingerprint
-        summary["model_digest"] = self.verifier.model_digest
-        summary["workload_signature"] = self.verifier.workload_signature
-        summary["space_digest"] = self.verifier.space.space_digest
-        summary["untried_suggestions"] = self.propose_next(strategy="grid", count=suggest_count)
-        return summary
+        return self._session.agent_feedback(
+            max_top_k=max_top_k, max_failures=max_failures, suggest_count=suggest_count
+        )
 
     def seal_lock(
         self,
         lock_path: str | Path | None = None,
     ) -> tuple[OptimizationEvidenceLock, Path]:
         """Seal the best verified candidate into a tamper-evident evidence lock."""
-
-        winner = self.ledger.best()
-        if winner is None:
-            raise EvidenceError("cannot seal evidence lock: no admitted trial in ledger")
-        baseline = self.ledger.baseline()
-        entry = EvidenceLockEntry.from_trials(winner, baseline)
-        target = (
-            Path(lock_path) if lock_path is not None else (self.work_dir / "evidence.lock.json")
-        )
-        if target.is_file():
-            lock = OptimizationEvidenceLock.load(target, verify=True).upsert(entry)
-        else:
-            lock = OptimizationEvidenceLock.create([entry])
-        saved = lock.save(target)
-        return lock, saved
+        if lock_path is not None:
+            return seal_evidence_lock(self.ledger, lock_path)
+        return self._session.seal_lock()
 
 
 def load_locked_trainer_config(
@@ -665,21 +595,16 @@ def load_locked_trainer_config(
     registry: Any | None = None,
 ) -> TrainerConfig:
     """Deterministically load and verify a locked ``TrainerConfig`` (zero search)."""
-
-    lock = OptimizationEvidenceLock.load(lock_path, verify=True, registry=registry)
-    hw_fp = hardware.fingerprint if isinstance(hardware, HardwareTarget) else str(hardware)
-    entry = lock.lookup(
+    _lock, entry = load_locked_entry(
+        lock_path,
         target_kind=target_kind,
-        hardware_fingerprint=hw_fp,
+        hardware=hardware,
         model_digest=model_digest,
         workload_signature=workload_signature,
+        strict=strict,
+        registry=registry,
     )
     if entry is None:
-        if strict:
-            raise EvidenceError(
-                f"no evidence lock entry for ({target_kind!r}, {hw_fp!r}, "
-                f"{model_digest[:12]!r}, {workload_signature!r})"
-            )
         return base_config
     unknown = sorted(set(entry.params) - _TRAINER_CONFIG_FIELDS)
     if unknown:

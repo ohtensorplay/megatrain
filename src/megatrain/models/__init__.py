@@ -19,7 +19,7 @@ _EXPORTS = {
     "BlockDiffusionLMGeometry": ".generic_diffusion",
     "CUAAction": ".generic_cua",
     "CUAActionSpaceSpec": ".generic_cua",
-    "CUADeploymentParityBundle": ".generic_cua",
+    "CUADeploymentVerificationBundle": ".generic_cua",
     "CUASafetyPolicy": ".generic_cua",
     "CUAToolProfile": ".generic_cua",
     "CausalLMGeometry": ".generic_causal_lm",

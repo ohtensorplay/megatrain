@@ -816,7 +816,7 @@ def test_mtp_checkpoint_loading_qwen_sidecar_deepseek_inline_and_megainfer_parit
     tmp_path: Path,
 ) -> None:
     """Verify Qwen mtp.safetensors sidecar & DeepSeek inline loading + MegaInfer forward parity."""
-    from megainfer.contracts.rotary import RotaryCache
+    from mega_models.llm import RotaryCache
     from megainfer.kernels.bindings import bind_kernel_plan
     from megainfer.kernels.ops import KernelPolicy
     from megainfer.manifest.mtp import ManifestMultiTokenPredictor

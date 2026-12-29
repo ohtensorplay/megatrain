@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 import tensorplay as tp
-from megainfer.contracts.cua import CoordinateSpaceSpec, CUAConfigError, ScreenGeometry
+from mega_spec.cua import CoordinateSpaceSpec, CUAConfigError, ScreenGeometry
 
 from megatrain.cua_data import (
     CUAEpisodeSample,

@@ -14,7 +14,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from megainfer.contracts.chat import (
+from mega_spec.chat import (
     CHAT_TEMPLATE_DIGEST_DOMAIN,
     ChatContractError,
     ChatTemplateEngine,

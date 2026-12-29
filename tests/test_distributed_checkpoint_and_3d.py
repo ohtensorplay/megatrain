@@ -11,7 +11,7 @@ import pytest
 import tensorplay as tp
 import tensorplay.nn as nn
 
-from megatrain import BaseTrainer, PipelineRunner, TrainerConfig, TrainSample, collate
+from megatrain import BaseTrainer, ParallelPlan, PipelineRunner, TrainerConfig, TrainSample, collate
 
 
 class _TinyLM(nn.Module):
@@ -64,45 +64,36 @@ def test_async_checkpoint_is_race_free_and_tamper_evident(tmp_path: Path) -> Non
     assert float((restored.head.weight - snap_w).abs().max().item()) == 0.0
 
 
-def test_sharded_format2_checkpoint_multi_rank_roundtrip(tmp_path: Path, monkeypatch) -> None:
-    model_r0 = _TinyLM()
-    model_r1 = _TinyLM()
-    t0 = BaseTrainer(model_r0, TrainerConfig(device="cpu", learning_rate=1e-2, amp=False))
-    t1 = BaseTrainer(model_r1, TrainerConfig(device="cpu", learning_rate=1e-2, amp=False))
+def test_dcp_checkpoint_filesystem_and_mega_roundtrip(tmp_path: Path) -> None:
+    model = _TinyLM()
+    t0 = BaseTrainer(
+        model,
+        TrainerConfig(
+            device="cpu",
+            learning_rate=1e-2,
+            amp=False,
+            checkpoint_storage="filesystem",
+        ),
+    )
     batch = collate([TrainSample([1, 2, 3, 4], [0, 1, 1, 1])])
     t0.train_step(batch)
-    t1.train_step(batch)
-    w0 = model_r0.head.weight.detach().clone()
-    w1 = model_r1.head.weight.detach().clone()
+    w0 = model.head.weight.detach().clone()
 
-    ckpt_dir = tmp_path / "step-sharded"
-    # Rank 1 writes its shard first, then rank 0 writes its shard + format-2 manifest.
-    monkeypatch.setattr(BaseTrainer, "_dist_rank_world", staticmethod(lambda: (1, 2)))
-    t1.save_checkpoint(ckpt_dir, sharded=True)
-    monkeypatch.setattr(BaseTrainer, "_dist_rank_world", staticmethod(lambda: (0, 2)))
-    t0.save_checkpoint(ckpt_dir, sharded=True, tag="sharded")
+    ckpt_dir = tmp_path / "step-dcp-fs"
+    t0.save_checkpoint(ckpt_dir, tag="dcp-fs")
 
     manifest = json.loads((ckpt_dir / "manifest.json").read_text(encoding="utf-8"))
-    assert manifest["format"] == 2
-    assert manifest["world_size"] == 2
-    assert set(manifest["rank_files"].keys()) == {"0", "1"}
+    assert manifest["format"] == 3
+    assert manifest["backend"] == "dcp"
+    assert manifest["storage"] == "filesystem"
+    assert (ckpt_dir / "dcp" / ".metadata").is_file()
 
-    # Restore rank 0 and rank 1 independently and confirm each gets its exact shard.
-    m0_new, m1_new = _TinyLM(), _TinyLM()
-    r0 = BaseTrainer(m0_new, TrainerConfig(device="cpu", amp=False))
-    r1 = BaseTrainer(m1_new, TrainerConfig(device="cpu", amp=False))
-    monkeypatch.setattr(BaseTrainer, "_dist_rank_world", staticmethod(lambda: (0, 2)))
-    r0.load_checkpoint(ckpt_dir)
-    monkeypatch.setattr(BaseTrainer, "_dist_rank_world", staticmethod(lambda: (1, 2)))
-    r1.load_checkpoint(ckpt_dir)
-
-    assert float((m0_new.head.weight - w0).abs().max().item()) == 0.0
-    assert float((m1_new.head.weight - w1).abs().max().item()) == 0.0
-
-    # World size mismatch must be rejected fail-closed.
-    monkeypatch.setattr(BaseTrainer, "_dist_rank_world", staticmethod(lambda: (0, 4)))
-    with pytest.raises(ValueError, match="world_size"):
-        r0.load_checkpoint(ckpt_dir)
+    m_new = _TinyLM()
+    r0 = BaseTrainer(m_new, TrainerConfig(device="cpu", amp=False))
+    meta = r0.load_checkpoint(ckpt_dir)
+    assert meta["tag"] == "dcp-fs"
+    assert r0.step_count == 1
+    assert float((m_new.head.weight - w0).abs().max().item()) == 0.0
 
 
 def test_composable_tp_fsdp_and_3d_tp_cp_dp_mesh_wiring(monkeypatch) -> None:
@@ -165,7 +156,11 @@ def test_composable_tp_fsdp_and_3d_tp_cp_dp_mesh_wiring(monkeypatch) -> None:
     m_2d = _TinyLM()
     BaseTrainer(
         m_2d,
-        TrainerConfig(device="cpu", amp=False, parallel="tp-fsdp", parallel_tp_size=2),
+        TrainerConfig(
+            device="cpu",
+            amp=False,
+            parallel=ParallelPlan(dp_mode="fsdp", tp=2),
+        ),
     )
     assert ("mesh", (2, 2), ("dp", "tp")) in recorded
     assert ("tp", "group:tp", ["layers.0", "layers.1"], False) in recorded
@@ -180,9 +175,7 @@ def test_composable_tp_fsdp_and_3d_tp_cp_dp_mesh_wiring(monkeypatch) -> None:
         TrainerConfig(
             device="cpu",
             amp=False,
-            parallel="tp-cp-dp",
-            parallel_tp_size=2,
-            parallel_cp_size=2,
+            parallel=ParallelPlan(dp_mode="ddp", tp=2, cp=2),
         ),
     )
     assert ("mesh", (2, 2, 2), ("dp", "cp", "tp")) in recorded
@@ -190,6 +183,24 @@ def test_composable_tp_fsdp_and_3d_tp_cp_dp_mesh_wiring(monkeypatch) -> None:
     assert m_3d.cp_size == 2
     assert m_3d.cp_dp_size == 2
     assert ("ddp", "group:dp") in recorded
+
+    # 3. 3D PP x CP x TP on world=8, pp=2, cp=2, tp=2
+    recorded.clear()
+    monkeypatch.setattr(dist, "get_world_size", lambda group=None: 8)
+    m_pp = _TinyLM()
+    t_pp = BaseTrainer(
+        m_pp,
+        TrainerConfig(
+            device="cpu",
+            amp=False,
+            parallel=ParallelPlan(pp=2, cp=2, tp=2),
+        ),
+    )
+    assert ("mesh", (2, 2, 2), ("pp", "cp", "tp")) in recorded
+    assert m_pp.pp_group == "group:pp"
+    assert m_pp.pp_size == 2
+    assert t_pp.parallel_context is not None
+    assert t_pp.parallel_context.pp_group == "group:pp"
 
 
 def test_pipeline_runner_validation_and_step(monkeypatch) -> None:
@@ -257,11 +268,10 @@ def test_ddp_checkpoint_unwraps_module_prefix(tmp_path) -> None:
             device="cpu",
             amp=False,
             checkpoint_dir=str(tmp_path),
-            sharded_checkpoint=True,
         ),
     )
     step_dir = tmp_path / "step-ddp"
-    trainer.save_checkpoint(step_dir, sharded=True)
+    trainer.save_checkpoint(step_dir)
 
     fresh = _TinyLM()
     reloader = BaseTrainer(fresh, TrainerConfig(device="cpu", amp=False))
@@ -291,5 +301,5 @@ def test_base_trainer_moves_cpu_policy_before_parallel_wrap(monkeypatch) -> None
         return mod
 
     monkeypatch.setattr(BaseTrainer, "_build_parallel_policy", _fake_build)
-    BaseTrainer(policy, TrainerConfig(device="cuda:0", amp=False, parallel="none"))
+    BaseTrainer(policy, TrainerConfig(device="cuda:0", amp=False, parallel=ParallelPlan()))
     assert seen_devices == ["cuda:0"]

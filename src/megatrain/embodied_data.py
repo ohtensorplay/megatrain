@@ -26,7 +26,7 @@ from pathlib import Path
 from typing import Any
 
 import tensorplay as tp
-from megainfer.contracts.embodied import EmbodimentNormStats
+from mega_spec.embodied import EmbodimentNormStats
 
 
 @dataclasses.dataclass(frozen=True, slots=True)

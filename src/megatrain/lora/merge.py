@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """LoRA / DoRA / QLoRA weight merging and streaming sharded checkpoint export.
 
-Supports two clean Kern-compatible workflows with zero PyTorch / PEFT deps:
+Supports two clean Kern-compatible workflows with zero external PEFT deps:
 1. :func:`merge_lora`: in-place unwraps every :class:`LoRALinear` and
    :class:`DoRALinear` (including NF4 / FP8 / Int4 frozen quantized bases) back
    into standard :class:`tensorplay.nn.Linear` modules so ``save_pretrained``
@@ -28,8 +28,8 @@ from typing import Any
 
 import tensorplay as tp
 import tensorplay.nn as nn
-from megainfer.contracts.chat import ChatTemplateSpec, chat_template_manifest_payload
-from megainfer.contracts.quant import dequantize_fp8_blockwise
+from mega_models.llm import dequantize_fp8_blockwise
+from mega_spec.chat import ChatTemplateSpec, chat_template_manifest_payload
 
 from .base import LoRAError, LoRALinear
 from .dora import DoRALinear
@@ -228,7 +228,7 @@ def merge_adapter_into_checkpoint(
     Non-targeted weights (including multimodal ``model.visual.*`` /
     ``audio_tower.*`` / ``mtp.*`` tensors) are preserved bit-for-bit untouched.
     Emits ``megatrain_export_manifest.json`` with SHA-256 digests for Kern /
-    HuggingFace / ``llama.cpp`` parity.
+    HuggingFace / ``llama.cpp`` compatibility.
     """
 
     base_root = Path(base_checkpoint_dir)
@@ -423,7 +423,7 @@ def _cli(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description=(
             "Stream-merge a TensorPlay megaTrain LoRA/DoRA adapter into "
-            "sharded HF safetensors (zero PyTorch)."
+            "sharded HF safetensors (pure TensorPlay)."
         )
     )
     parser.add_argument("--base", required=True, help="Base HF safetensors checkpoint directory")

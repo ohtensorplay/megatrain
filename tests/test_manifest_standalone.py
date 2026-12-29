@@ -294,22 +294,16 @@ def test_subprocess_confirms_ssot_and_zero_serving_runtime_import(tmp_path: Path
     pkg = _write_minimal_manifest_package(tmp_path / "isolated_pkg")
     megatrain_src = Path(__file__).resolve().parents[1] / "src"
     sibling_root = Path(__file__).resolve().parents[2]
-    megainfer_candidates = (
-        sibling_root / "megaInfer" / "src",
-        sibling_root / "megainfer" / "src",
-    )
-    megainfer_src = next(
-        (path for path in megainfer_candidates if path.is_dir()), megainfer_candidates[0]
-    )
+    megamodels_src = sibling_root / "megaModels" / "src"
     tensorplay_root = sibling_root / "tensorplay-main"
     env = dict(os.environ)
     env["PYTHONPATH"] = os.pathsep.join(
-        (str(tensorplay_root), str(megainfer_src), str(megatrain_src))
+        (str(tensorplay_root), str(megamodels_src), str(megatrain_src))
     )
     code = (
         "import sys, tensorplay as tp\n"
-        "from megainfer.contracts import CausalLMGeometry as CGeom\n"
-        "from megainfer.contracts.rotary import RotaryCache as CRotary\n"
+        "from mega_spec.geometry import CausalLMGeometry as CGeom\n"
+        "from mega_models.llm import RotaryCache as CRotary\n"
         "from megatrain.models import (\n"
         "    CausalLMGeometry, ManifestCausalLMForTraining,\n"
         "    MiniCPM4ForCausalLM, RotaryCache,\n"
@@ -320,8 +314,7 @@ def test_subprocess_confirms_ssot_and_zero_serving_runtime_import(tmp_path: Path
         "dtype=tp.float32)\n"
         "assert r['unexpected'] == 0\n"
         "forbidden = (\n"
-        "    'megainfer.runtime', 'megainfer.kernels', 'megainfer.gateway',\n"
-        "    'megainfer.models', 'triton', 'fastapi',\n"
+        "    'megainfer', 'triton', 'fastapi', 'torch',\n"
         ")\n"
         "loaded_bad = [\n"
         "    k for k in sys.modules\n"

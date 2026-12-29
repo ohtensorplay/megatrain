@@ -144,7 +144,7 @@ def test_generic_moe_3d_packed_dora_grouped_gemm_and_peft_export_cuda():
     """Verify zero-copy GroupedMM + 3D packed DoRA + Triton GroupedRowScale parity on CUDA."""
     if not tp.cuda.is_available():
         pytest.skip("CUDA unavailable")
-    from megainfer.contracts.geometry import CausalLMGeometry
+    from mega_spec.geometry import CausalLMGeometry
 
     from megatrain.lora import DoRAConfig, inject_dora, lora_plus_optimizer
     from megatrain.models.generic_causal_lm import GenericTrainingMoE
@@ -216,7 +216,7 @@ def test_packed_quantized_moe_w4a16_fp8_and_kv_cache_cuda():
     """Verify 3D Packed W4A16/FP8 MoE + Triton dequant + adapter reload + KV-cache parity."""
     if not tp.cuda.is_available():
         pytest.skip("CUDA required")
-    from megainfer.contracts.geometry import CausalLMGeometry
+    from mega_spec.geometry import CausalLMGeometry
 
     from megatrain.lora import LoraConfig, inject_lora, lora_plus_optimizer
     from megatrain.models.generic_causal_lm import GenericCausalLMForTraining

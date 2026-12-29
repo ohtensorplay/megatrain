@@ -2,10 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Day-0 Multimodal (Vision + Video + Audio + Omni) training model for megaTrain.
 
-Composes :class:`GenericCausalLMForTraining` with the pure-TensorPlay SSOT
-:class:`~megainfer.contracts.multimodal_modules.UniversalVisionTower` and
-:class:`~megainfer.contracts.multimodal_modules.UniversalAudioTower` from
-``megainfer.contracts`` — zero code duplication and zero serving-runtime imports.
+Composes :class:`GenericCausalLMForTraining` with the pure-TensorPlay
+:class:`~mega_models.vision.UniversalVisionTower` and
+:class:`~mega_models.vision.UniversalAudioTower` — zero serving-runtime imports.
 """
 
 from __future__ import annotations
@@ -16,12 +15,12 @@ from typing import Any
 
 import tensorplay as tp
 import tensorplay.nn as nn
-from megainfer.contracts.multimodal import MultimodalGeometry
-from megainfer.contracts.multimodal_modules import (
+from mega_models.vision import (
     UniversalAudioTower,
     UniversalVisionTower,
     load_multimodal_safetensors,
 )
+from mega_spec.multimodal import MultimodalGeometry
 
 from megatrain.models.generic_causal_lm import (
     GenericCausalLMForTraining,

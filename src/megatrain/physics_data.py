@@ -26,7 +26,7 @@ from pathlib import Path
 from typing import Any
 
 import tensorplay as tp
-from megainfer.contracts.physics import PhysicsNormStats
+from mega_spec.physics import PhysicsNormStats
 
 
 @dataclasses.dataclass(frozen=True, slots=True)

@@ -19,7 +19,7 @@ from pathlib import Path
 
 import tensorplay as tp
 import tensorplay.nn as nn
-from megainfer.contracts.chat import (
+from mega_spec.chat import (
     ChatTemplateEngine,
     ChatTemplateSpec,
     chat_template_manifest_payload,
