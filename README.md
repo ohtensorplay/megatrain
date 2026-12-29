@@ -25,7 +25,7 @@
 
 **megaTrain** 是 **TensorPlay Mega 生态**的 Layer 1 训练运行时（`TrainRuntime`）：把“怎么训练”（单一规范执行器 `StepExecutor`、组合式 `ParallelPlan`、1F1B 流水线、AMP/GradScaler、梯度裁剪、EMA、核心 DCP + HF `safetensors` 检查点）与“训练什么模型和目标”（LLM / MoE / VLM / CNN / Swin / ViT / 具身 VLA / CUA / 物理神经算子 / 对齐 / RL）彻底解耦。
 
-- `megaTrain` 依赖 Layer 0 [TensorPlay](https://github.com/bluemoon-o2/TensorPlay)、Plane 0.5 [tensorplay-observability](https://github.com/ohtensorplay/tensorplay-observability) 与 Layer 2 [megaModel](https://github.com/ohtensorplay/megamodel)（`mega_spec` / `mega_models`），与推理网关和 RL 控制面保持零循环依赖。
+- `megaTrain` 依赖 Layer 0 [TensorPlay](https://github.com/bluemoon-o2/TensorPlay)、Plane 0.5 [tensorplay-observability](https://github.com/ohtensorplay/tensorplay-observability) 与仓库内隔离的 Layer 2 子包 [`packages/mega-model`](packages/mega-model/)（`mega_spec` / `mega_models`），与推理网关和 RL 控制面保持零循环依赖。
 - [megaRL](https://github.com/ohtensorplay/megarl) 直接复用 `megaTrain` 的规范 `StepExecutor`、对齐损失（DPO/ORPO/SimPO/KTO/APO）与变长微批打包，不再维护重复的训练循环。
 - 前向、反向、优化器、分布式检查点与校验和均为完整生产实现。
 
@@ -42,15 +42,16 @@
 | 层级 | 仓库 | 职责 |
 | --- | --- | --- |
 | **Layer 0** | [TensorPlay](https://github.com/bluemoon-o2/TensorPlay) | 张量运行时、`tensorplay.ops.mega`（13 个规范算子）、`tp.accelerator.Graph()`、Stax 编译器、`DeviceMesh`/`DTensor`/FSDP2/DCP、`tensorplay.vision`（Hub v2 TOML）、`tensorplay.serve.GraphRuntime` |
-| **Plane 0.5** | [megaControlPlane](https://github.com/ohtensorplay/megacontrolplane) + [tensorplay-observability](https://github.com/ohtensorplay/tensorplay-observability) | 共享 Rust 控制面网关/路由/Radix 缓存 + 跨语言指标、日志与 `tp_observability.search` 证据锁 |
-| **Layer 1 (`TrainRuntime`)** | **megaTrain（本仓库）** | 规范 `StepExecutor`、组合式 `ParallelPlan`（DDP/FSDP2/HSDP/TP/CP/PP-1F1B/EP/Domain/ZeRO-1）、核心 DCP + HF `safetensors` 检查点、LLM/VLM/CNN/Swin/ViT/LoRA/对齐训练 |
+| **Plane 0.5** | `MegaInfer/rust/control-plane` + [tensorplay-observability](https://github.com/ohtensorplay/tensorplay-observability) | 共享 Rust 控制面网关/路由/Radix 缓存 + 跨语言指标、日志与 `tp_observability.search` 证据锁 |
+| **Layer 1 (`TrainRuntime`)** | **megaTrain（本仓库 `src/megatrain/`）** | 规范 `StepExecutor`、组合式 `ParallelPlan`（DDP/FSDP2/HSDP/TP/CP/PP-1F1B/EP/Domain/ZeRO-1）、核心 DCP + HF `safetensors` 检查点、LLM/VLM/CNN/Swin/ViT/LoRA/对齐训练 |
 | **Layer 1 (`TokenRuntime` / `OrchestrationRuntime`)** | [MegaInfer](https://github.com/ohtensorplay/megainfer) · [megaRL](https://github.com/ohtensorplay/megarl) | 连续批处理有状态 KV 推理运行时；异步 RL 编排运行时（复用 `megaTrain.StepExecutor`） |
-| **Layer 2** | [megaModel](https://github.com/ohtensorplay/megamodel) | 纯标准库配置契约 `mega_spec` + 通用模块化 `mega_models`（LLM/Vision/Diffusion/Embodied/Physics/CUA） |
-| **Layer 3** | [megaRecipe](https://github.com/ohtensorplay/megarecipe) | 领域工作流与论文配方（Diffusion、Embodied、Physics、CUA、dLLM、RL 环境） |
+| **Layer 2** | **megaTrain `packages/mega-model/`**（`mega-model`） | 零运行时依赖的独立子包：纯标准库配置契约 `mega_spec` + 通用模块化 `mega_models`（LLM/Vision/Diffusion/Embodied/Physics/CUA） |
+| **Layer 3** | `MegaInfer/recipes/` · `megaTrain/recipes/` · `megaRL/recipes/` | 可选隔离的领域工作流与论文配方包（`megainfer-recipes`、`megarl-recipes`） |
 
 ## 安装
 
 ```bash
+python -m pip install --no-build-isolation --no-deps -e ./packages/mega-model
 python -m pip install -e ".[test]" --extra-index-url https://download.tensorplay.cn/simple
 ```
 
@@ -73,7 +74,7 @@ trainer = BaseTrainer(
         max_grad_norm=1.0,
         amp=True,
         amp_dtype="bfloat16",
-        parallel_plan=ParallelPlan(dp_mode="fsdp-blocks"),
+        parallel=ParallelPlan(dp_mode="fsdp-blocks"),
         seed=42,
         checkpoint_dir="ckpt",
     ),
@@ -122,7 +123,7 @@ plan = ParallelPlan(
         "blocks.*.fc2": "row",
     },
 )
-trainer = BaseTrainer(model, TrainerConfig(device="cuda", parallel_plan=plan))
+trainer = BaseTrainer(model, TrainerConfig(device="cuda", parallel=plan))
 ```
 
 词表分片输出头（`tp.nn.parallel.VocabParallelHead`）属于模型布局，配合 `sft_loss_vocab_parallel` 使用：
@@ -134,7 +135,7 @@ trainer = BaseTrainer(
     model,  # model.head = tp.nn.parallel.VocabParallelHead(hidden, vocab)
     TrainerConfig(
         device="cuda",
-        parallel_plan=ParallelPlan(dp_mode="ddp", sparse_grad_embeddings=True),
+        parallel=ParallelPlan(dp_mode="ddp", sparse_grad_embeddings=True),
     ),
 )
 trainer.train_step(batch, loss_fn=sft_loss_vocab_parallel, loss_kwargs={"head": model.head})
@@ -183,9 +184,9 @@ load_hf_safetensors(model, "export/model.safetensors")
 
 检查点支持原子发布、`LATEST` 指针、按 mtime 裁剪，以及 `checkpoint_artifacts` / `load_checkpoint_artifacts` 扩展钩子（供 `megaRL` 将 critic 等附加模块纳入同一 SHA-256 manifest 校验）。
 
-## 领域模型接入（Layer 2 `megaModel`）
+## 领域模型接入（Layer 2 `packages/mega-model`）
 
-多模态 VLM、具身 VLA / 世界模型、CUA 2.0、扩散与物理神经算子的模型结构和纯标准库配置契约统一来自 Layer 2 [`megaModel`](https://github.com/ohtensorplay/megamodel)（`mega_spec` + `mega_models`），零推理运行时或第三方仿真器依赖：
+多模态 VLM、具身 VLA / 世界模型、CUA 2.0、扩散与物理神经算子的模型结构和纯标准库配置契约统一来自本仓库内完全隔离的 Layer 2 子包 [`packages/mega-model/`](packages/mega-model/)（分发名 `mega-model`，提供 `mega_spec` + `mega_models`，零推理/训练运行时依赖）：
 
 - **具身智能训练**（[`devdocs/embodied-training.md`](devdocs/embodied-training.md)）：`megatrain.models.generic_vla` 复用 `mega_models.embodied`（`UniversalVLAModel`、`UniversalWorldModel`、`ActionConditionedJEPA`、`AsymmetricActorCritic`），配合 `megatrain.embodied_data` 的多形态打包、RTC 延迟增强与 `EmbodimentNormStats` manifest 摘要锁。
 - **CUA 2.0 多模态 SFT**（[`devdocs/cua-training.md`](devdocs/cua-training.md)）：`megatrain.models.generic_cua` 与 `megatrain.cua_data` 复用 `mega_spec.cua` 与 `GenericMultimodalLMForTraining`，提供严格零梯度的视觉/观测掩码、滑动视觉窗口、坐标精度加权与 `CoordinateSpaceSpec` SHA-256 摘要锁。
@@ -227,4 +228,4 @@ make bench-guard  # 检查当前 GPU 是否安静到可计时
 ## 生态链接
 
 - [TensorPlay 官网](https://www.tensorplay.cn/zh-CN/) · [megaTrain 项目页](https://www.tensorplay.cn/zh-CN/projects/megatrain) · [文档](https://www.tensorplay.cn/docs/) · [MegaHub](https://mega.tensorplay.cn/)
-- [TensorPlay](https://github.com/bluemoon-o2/TensorPlay) · [megaControlPlane](https://github.com/ohtensorplay/megacontrolplane) · [tensorplay-observability](https://github.com/ohtensorplay/tensorplay-observability) · [MegaInfer](https://github.com/ohtensorplay/megainfer) · [megaRL](https://github.com/ohtensorplay/megarl) · [megaModel](https://github.com/ohtensorplay/megamodel) · [megaRecipe](https://github.com/ohtensorplay/megarecipe)
+- [TensorPlay](https://github.com/bluemoon-o2/TensorPlay) · [tensorplay-observability](https://github.com/ohtensorplay/tensorplay-observability) · [MegaInfer](https://github.com/ohtensorplay/megainfer) · [megaTrain](https://github.com/ohtensorplay/megatrain) · [megaRL](https://github.com/ohtensorplay/megarl)

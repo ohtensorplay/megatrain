@@ -294,7 +294,7 @@ def test_subprocess_confirms_ssot_and_zero_serving_runtime_import(tmp_path: Path
     pkg = _write_minimal_manifest_package(tmp_path / "isolated_pkg")
     megatrain_src = Path(__file__).resolve().parents[1] / "src"
     sibling_root = Path(__file__).resolve().parents[2]
-    megamodel_src = sibling_root / "megaModel" / "src"
+    megamodel_src = Path(__file__).resolve().parents[1] / "packages" / "mega-model" / "src"
     tensorplay_root = sibling_root / "tensorplay-main"
     env = dict(os.environ)
     env["PYTHONPATH"] = os.pathsep.join(
