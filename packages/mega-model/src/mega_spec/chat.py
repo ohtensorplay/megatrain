@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """SSOT chat-template, tokenization, and loss-mask contract across megaInfer/megaTrain/megaRL.
 
-Pure Python stdlib on import (zero TensorPlay, Triton, FastAPI, or serving-runtime
+Pure Python stdlib on import (zero TensorPlay, Triton, HTTP server, or serving-runtime
 dependencies). ``jinja2`` and ``tokenizers`` are imported lazily only when
 rendering templates or encoding token ids.
 

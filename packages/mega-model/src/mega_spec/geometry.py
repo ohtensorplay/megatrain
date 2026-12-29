@@ -3,7 +3,7 @@
 """Single Source of Truth for causal-LM model geometry (GPU-free).
 
 Shared by ``megaInfer``, ``megaTrain``, and ``megaRL`` with zero dependency on
-TensorPlay, Triton, FastAPI, or any serving runtime module. Parses either a
+TensorPlay, Triton, HTTP server, or any serving runtime module. Parses either a
 Kern-style ``manifest.json`` (schema v1) or any HuggingFace ``config.json``
 (including nested VLM ``text_config``/``llm_config``, DeepSeek MLA, classic
 LayerNorm / non-gated MLP / parallel-residual families, and transformers v5

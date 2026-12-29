@@ -193,14 +193,13 @@ class EMAHelper:
         }
 
     def load_state_dict(self, state: Mapping[str, Any]) -> None:
-        if "module" in state and isinstance(state["module"], Mapping):
-            self.module.load_state_dict(state["module"])
-            self._updates = int(state.get("updates", 0))
-            self._averaged.n_averaged.fill_(max(self._updates, 1))
-        else:
-            # Backward-compatible load of raw model state_dict
-            self.module.load_state_dict(dict(state))
-            self._averaged.n_averaged.fill_(1)
+        if "module" not in state or not isinstance(state["module"], Mapping):
+            raise ValueError(
+                "EMAHelper.load_state_dict expects canonical {'module', 'updates', 'decay'}"
+            )
+        self.module.load_state_dict(state["module"])
+        self._updates = int(state.get("updates", 0))
+        self._averaged.n_averaged.fill_(max(self._updates, 1))
         self._ema_primed = True
 
 

@@ -7,8 +7,7 @@ native distributed checkpointer (``tensorplay.distributed.checkpoint`` with
 ``MegaStorageWriter`` / ``FileSystemWriter``) while preserving:
 
 * SHA-256 tamper-evident manifest verification + atomic ``LATEST`` pointer;
-* bidirectional HuggingFace ``*.safetensors`` weight export and import;
-* read compatibility with historical format-1 / format-2 checkpoints.
+* bidirectional HuggingFace ``*.safetensors`` weight export and import.
 """
 
 from __future__ import annotations

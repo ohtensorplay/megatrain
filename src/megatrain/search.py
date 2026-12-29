@@ -59,6 +59,7 @@ from tp_observability.search import (
 from .batch import TrainBatch
 from .config import TrainerConfig
 from .losses import sft_loss
+from .parallel import ParallelPlan
 from .trainer import BaseTrainer
 
 
@@ -254,8 +255,16 @@ class TrainingRecipeSpace:
         resolved = self.spec.validate_params(params)
         if resolved.get("compile_dynamic") and not resolved.get("compile_policy"):
             raise SearchContractError("compile_dynamic=True requires compile_policy=True")
-        if resolved.get("zero_optimizer") and resolved.get("parallel") == "ep":
-            raise SearchContractError("zero_optimizer=True is incompatible with parallel='ep'")
+        par = resolved.get("parallel")
+        if (
+            isinstance(par, ParallelPlan)
+            and par.zero_optimizer
+            and par.ep > 1
+            and par.dp_mode == "none"
+        ):
+            raise SearchContractError(
+                "ParallelPlan(zero_optimizer=True) requires a data-parallel axis alongside ep > 1"
+            )
         if not self.device.startswith("cuda"):
             if resolved.get("amp"):
                 raise SearchContractError("amp=True is not applicable on CPU")

@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Pure-TensorPlay SSOT Diffusion (DiT / Video-DiT / dLLM) & Talking Avatar modules.
 
-Zero serving-runtime, Triton, FastAPI, or gateway imports — shared directly by
+Zero serving-runtime, Triton, HTTP server, or gateway imports — shared directly by
 ``megaInfer`` (inference + CUDA Graph + ``mega_models.diffusion.cache`` + streaming
 talking avatar), ``megaTrain`` (Flow-Matching & Masked-Diffusion pretraining/SFT),
 and ``megaRL`` (Flow-GRPO / DiffNFT continuous RL & dLLM RL).

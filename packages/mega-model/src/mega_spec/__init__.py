@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Pure-Python canonical data schemas shared across the TensorPlay Mega ecosystem.
 
-Contains zero TensorPlay, Triton, FastAPI, or runtime imports so inference,
+Contains zero TensorPlay, Triton, HTTP server, or runtime imports so inference,
 training, RL, and offline tools share one acyclic contract layer.
 """
 

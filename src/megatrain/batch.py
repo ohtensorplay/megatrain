@@ -13,6 +13,7 @@ from __future__ import annotations
 import dataclasses
 import random
 from collections.abc import Sequence
+from typing import Any
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -117,6 +118,44 @@ def _chunk(sample: TrainSample, max_tokens: int, alignment: int) -> list[TrainSa
         TrainSample(sample.token_ids[start : start + step], mask[start : start + step])
         for start in range(0, sample.length, step)
     ]
+
+
+def pack_indexed_by_budget(
+    indexed: Sequence[tuple[int, Any]],
+    *,
+    max_tokens: int,
+    alignment: int = 1,
+) -> list[list[tuple[int, Any]]]:
+    """First-fit-decreasing token-budget packing over ``(orig_index, sample)``.
+
+    Shared by ``megaTrain`` and ``megaRL`` so padded ``batch_size * aligned_len``
+    stays within ``max_tokens`` while preserving caller ordering indices.
+    """
+    if max_tokens <= 0:
+        raise ValueError("max_tokens must be positive")
+    if alignment <= 0:
+        raise ValueError("alignment must be positive")
+
+    ordered = sorted(indexed, key=lambda pair: int(pair[1].length), reverse=True)
+    groups: list[list[tuple[int, Any]]] = []
+    current: list[tuple[int, Any]] = []
+    current_len = 0
+    for index, sample in ordered:
+        sample_len = int(sample.length)
+        candidate_len = max(current_len, sample_len)
+        aligned = ((candidate_len + alignment - 1) // alignment) * alignment
+        if current and aligned * (len(current) + 1) > max_tokens:
+            groups.append(current)
+            current, current_len = [], 0
+            candidate_len = sample_len
+            aligned = ((candidate_len + alignment - 1) // alignment) * alignment
+        if aligned > max_tokens:
+            raise ValueError(f"sample of length {sample_len} exceeds aligned token budget")
+        current.append((index, sample))
+        current_len = candidate_len
+    if current:
+        groups.append(current)
+    return groups
 
 
 def pack_samples(

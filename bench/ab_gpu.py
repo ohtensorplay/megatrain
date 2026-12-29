@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Reproducible GPU A/B for the megaTrain optimization claims.
 
-Compares a legacy-style step (host-list batch rebuild + full log_softmax CE)
+Compares a naive baseline step (host-list batch rebuild + full log_softmax CE)
 against the optimized paths (zero-copy device batch, logsumexp CE, chunked CE,
 AMP). All variants use the same model, batch, seed and hardware, and assert
 that the loss is unchanged.
@@ -28,8 +28,8 @@ from bench_step import BenchPolicy, make_samples
 from megatrain import BaseTrainer, TensorBatch, TrainerConfig, sft_loss
 
 
-def legacy_loss(logits, tensors):
-    """Old path: materialize the full [B, L, vocab] log_softmax."""
+def naive_baseline_loss(logits, tensors):
+    """Unfused baseline: materialize the full [B, L, vocab] log_softmax."""
     shift_logits = logits[:, :-1, :]
     shift_ids = tensors.input_ids[:, 1:]
     logps = tp.gather(F.log_softmax(shift_logits, dim=-1), -1, shift_ids.unsqueeze(-1)).squeeze(-1)
@@ -61,7 +61,7 @@ def main() -> None:
     tokens = args.steps * args.batch * args.seq
 
     variants = [
-        ("legacy", False, "float16", None, legacy_loss, host_batch),
+        ("baseline", False, "float16", None, naive_baseline_loss, host_batch),
         ("optimized_native", False, "float16", None, sft_loss, device_batch),
         ("optimized_native_zero_copy", False, "float16", "native", sft_loss, device_batch),
         ("optimized_chunked_native", False, "float16", "native", sft_loss, device_batch),
@@ -126,11 +126,11 @@ def main() -> None:
     baseline_loss = results[0]["loss"]
     for row in results[1:5]:
         assert abs(row["loss"] - baseline_loss) < 1e-3, (
-            f"loss mismatch: {row['variant']} {row['loss']} vs legacy {baseline_loss}"
+            f"loss mismatch: {row['variant']} {row['loss']} vs baseline {baseline_loss}"
         )
     base = results[0]
     for row in results[1:]:
-        row["speedup_vs_legacy"] = round(row["tokens_per_second"] / base["tokens_per_second"], 3)
+        row["speedup_vs_baseline"] = round(row["tokens_per_second"] / base["tokens_per_second"], 3)
         row["peak_mem_saved_mib"] = round(base["peak_memory_mib"] - row["peak_memory_mib"], 1)
     print(
         json.dumps(

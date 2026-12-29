@@ -42,60 +42,18 @@ sys.path.insert(0, str(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 import tensorplay as tp  # noqa: E402
 import tensorplay.nn as nn  # noqa: E402
 
+from megatrain.vision import build_vision_model  # noqa: E402
+
 MEAN = np.asarray((0.4914, 0.4822, 0.4465), dtype=np.float32)
 STD = np.asarray((0.2470, 0.2435, 0.2616), dtype=np.float32)
 
 
-class BasicBlock(nn.Module):
-    def __init__(self, in_ch: int, out_ch: int, stride: int) -> None:
-        super().__init__()
-        self.has_shortcut = stride != 1 or in_ch != out_ch
-        self.conv1 = nn.Conv2d(in_ch, out_ch, 3, stride, 1, bias=False)
-        self.bn1 = nn.BatchNorm2d(out_ch)
-        self.relu = nn.ReLU()
-        self.conv2 = nn.Conv2d(out_ch, out_ch, 3, 1, 1, bias=False)
-        self.bn2 = nn.BatchNorm2d(out_ch)
-        if self.has_shortcut:
-            self.shortcut = nn.Sequential(
-                nn.Conv2d(in_ch, out_ch, 1, stride, 0, bias=False),
-                nn.BatchNorm2d(out_ch),
-            )
-
-    def forward(self, x):
-        y = self.relu(self.bn1(self.conv1(x)))
-        y = self.bn2(self.conv2(y))
-        if self.has_shortcut:
-            x = self.shortcut(x)
-        return self.relu(y + x)
-
-
-class ResNet18(nn.Module):
-    def __init__(self, num_classes: int = 10) -> None:
-        super().__init__()
-        self.conv1 = nn.Conv2d(3, 64, 3, 1, 1, bias=False)
-        self.bn1 = nn.BatchNorm2d(64)
-        self.relu = nn.ReLU()
-        channels = [64, 128, 256, 512]
-        self.stages = nn.ModuleList()
-        for stage in range(4):
-            blocks = nn.ModuleList()
-            for block in range(2):
-                in_ch = (
-                    (64 if stage == 0 else channels[stage - 1]) if block == 0 else channels[stage]
-                )
-                stride = 2 if stage > 0 and block == 0 else 1
-                blocks.append(BasicBlock(in_ch, channels[stage], stride))
-            self.stages.append(blocks)
-        self.gap = nn.AdaptiveAvgPool2d(1)
-        self.flatten = nn.Flatten()
-        self.fc = nn.Linear(512, num_classes)
-
-    def forward(self, x):
-        x = self.relu(self.bn1(self.conv1(x)))
-        for blocks in self.stages:
-            for block in blocks:
-                x = block(x)
-        return self.fc(self.flatten(self.gap(x)))
+def ResNet18(num_classes: int = 10) -> nn.Module:
+    """Build CIFAR-10 ResNet-18 via ``megatrain.vision.build_vision_model``."""
+    model = build_vision_model("resnet18", num_classes=num_classes)
+    model.conv1 = nn.Conv2d(3, 64, 3, 1, 1, bias=False)
+    model.maxpool = nn.Identity()
+    return model
 
 
 def load_cifar(path: str) -> tuple[np.ndarray, np.ndarray]:

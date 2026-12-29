@@ -9,7 +9,14 @@ in the RL layer that depends on this package (e.g. megaRL).
 """
 
 from .adapters import AuxModuleSpec, BatchAdapter, DictBatchAdapter, EMAHelper
-from .batch import TrainBatch, TrainSample, collate, pack_samples, slice_batch
+from .batch import (
+    TrainBatch,
+    TrainSample,
+    collate,
+    pack_indexed_by_budget,
+    pack_samples,
+    slice_batch,
+)
 from .checkpoint import (
     DCP_FORMAT_VERSION,
     export_hf_safetensors,
@@ -189,6 +196,7 @@ __all__ = [
     "build_pipeline_schedule_plan",
     "convert_linear_to_fp8",
     "hardware_fp8_supported",
+    "pack_indexed_by_budget",
     "quantize_fp8_blockwise",
     "quantize_fp8_tilewise",
     "run_dualpipe",

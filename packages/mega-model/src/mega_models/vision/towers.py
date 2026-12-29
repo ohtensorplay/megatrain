@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Pure-TensorPlay SSOT multimodal towers shared by megaInfer, megaTrain, and megaRL.
 
-Contains zero serving-runtime, Triton, FastAPI, or gateway imports so
+Contains zero serving-runtime, Triton, HTTP server, or gateway imports so
 ``megaTrain`` and ``megaRL`` can import :class:`UniversalVisionTower` and
 :class:`UniversalAudioTower` directly without coupling to ``megainfer.runtime``.
 
