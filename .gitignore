@@ -8,8 +8,12 @@ build/
 dist/
 .tp_cache/
 
-# Internal design / engineering notes (not for publication)
+# Internal design / engineering notes & agent rules (not for publication)
+devdoc/
 devdocs/
+**/devdoc/
+docs/design/
+AGENTS.md
 
 # Local experiment artifacts (checkpoints, datasets, logs)
 runs/

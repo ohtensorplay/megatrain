@@ -188,8 +188,8 @@ load_hf_safetensors(model, "export/model.safetensors")
 
 多模态 VLM、具身 VLA / 世界模型、CUA 2.0、扩散与物理神经算子的模型结构和纯标准库配置契约统一来自本仓库内完全隔离的 Layer 2 子包 [`packages/mega-model/`](packages/mega-model/)（分发名 `mega-model`，提供 `mega_spec` + `mega_models`，零推理/训练运行时依赖）：
 
-- **具身智能训练**（[`devdocs/embodied-training.md`](devdocs/embodied-training.md)）：`megatrain.models.generic_vla` 复用 `mega_models.embodied`（`UniversalVLAModel`、`UniversalWorldModel`、`ActionConditionedJEPA`、`AsymmetricActorCritic`），配合 `megatrain.embodied_data` 的多形态打包、RTC 延迟增强与 `EmbodimentNormStats` manifest 摘要锁。
-- **CUA 2.0 多模态 SFT**（[`devdocs/cua-training.md`](devdocs/cua-training.md)）：`megatrain.models.generic_cua` 与 `megatrain.cua_data` 复用 `mega_spec.cua` 与 `GenericMultimodalLMForTraining`，提供严格零梯度的视觉/观测掩码、滑动视觉窗口、坐标精度加权与 `CoordinateSpaceSpec` SHA-256 摘要锁。
+- **具身智能训练**：`megatrain.models.generic_vla` 复用 `mega_models.embodied`（`UniversalVLAModel`、`UniversalWorldModel`、`ActionConditionedJEPA`、`AsymmetricActorCritic`），配合 `megatrain.embodied_data` 的多形态打包、RTC 延迟增强与 `EmbodimentNormStats` manifest 摘要锁。
+- **CUA 2.0 多模态 SFT**：`megatrain.models.generic_cua` 与 `megatrain.cua_data` 复用 `mega_spec.cua` 与 `GenericMultimodalLMForTraining`，提供严格零梯度的视觉/观测掩码、滑动视觉窗口、坐标精度加权与 `CoordinateSpaceSpec` SHA-256 摘要锁。
 - **物理神经算子 / 扩散 / 多模态**：`models/generic_physics.py`、`models/generic_diffusion.py`、`models/generic_multimodal.py` 均直接组合 `mega_models` 对应模块。
 
 ## 离线可搜索调优与证据锁（`megatrain.search`）
@@ -223,7 +223,7 @@ make hooks        # 安装 pre-commit 与 commit-msg 钩子
 make bench-guard  # 检查当前 GPU 是否安静到可计时
 ```
 
-性能基准方法与实测记录见 [`devdocs/performance.md`](devdocs/performance.md)；与 `megaRL` 的集成约定见 [`devdocs/megarl-integration.md`](devdocs/megarl-integration.md)；仓库协作与 DCO 签名规则（`git commit -s`）见 [`CONTRIBUTING.md`](CONTRIBUTING.md)。
+仓库协作与 DCO 签名规则（`git commit -s`）见 [`CONTRIBUTING.md`](CONTRIBUTING.md)。
 
 ## 生态链接
 
