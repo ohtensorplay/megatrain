@@ -260,7 +260,7 @@ def test_sft_lora_export_and_full_checkpoint_roundtrip_to_megainfer(tmp_path: Pa
 
 def test_generic_causal_lm_parallel_hooks_and_checkpointing(tmp_path: Path) -> None:
     """Verify GenericCausalLMForTraining exposes tp_plan, sparse MoE EP hook, and grad ckpt."""
-    from megainfer.contracts import CausalLMGeometry
+    from mega_spec.geometry import CausalLMGeometry
 
     from megatrain.moe import prepare_expert_parallel
 
