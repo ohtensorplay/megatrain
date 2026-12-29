@@ -419,6 +419,66 @@ class _GroupedMM(Function):
         return grad_x, grad_w, None
 
 
+class _GroupedMMBlockwiseFP8(Function):
+    """Differentiable grouped blockwise FP8 GEMM over sorted MoE tokens (zero host syncs)."""
+
+    @staticmethod
+    def forward(ctx, x, weight, offs, fp8_config):
+        ctx.save_for_backward(x, weight, offs)
+        ctx.fp8_config = fp8_config
+        with tp.no_grad():
+            from .fp8_training import (
+                quantize_dequantize_fp8_blockwise_nd,
+                quantize_dequantize_fp8_tilewise,
+            )
+
+            blk = min(fp8_config.block_size, fp8_config.weight_block_size)
+            dt = x.dtype
+            x_dq = quantize_dequantize_fp8_tilewise(
+                x, block_size=blk, fmt=fp8_config.format, out_dtype=dt
+            )
+            w_dq = quantize_dequantize_fp8_blockwise_nd(
+                weight, block_size=blk, fmt=fp8_config.format, out_dtype=dt
+            )
+            return F.grouped_mm(x_dq, w_dq, offs)
+
+    @staticmethod
+    def backward(ctx, grad_out):
+        x, weight, offs = ctx.saved_tensors
+        fp8_config = ctx.fp8_config
+        grad_w_fn = _get_triton_grouped_grad_w()
+        with tp.no_grad():
+            from .fp8_training import (
+                quantize_dequantize_fp8_blockwise_nd,
+                quantize_dequantize_fp8_tilewise,
+            )
+
+            grad_out_c = grad_out.contiguous()
+            dt = grad_out_c.dtype
+            blk = min(fp8_config.block_size, fp8_config.weight_block_size)
+            if fp8_config.quantize_backward:
+                g_dq = quantize_dequantize_fp8_tilewise(
+                    grad_out_c, block_size=blk, fmt=fp8_config.grad_format, out_dtype=dt
+                )
+                w_dq = quantize_dequantize_fp8_blockwise_nd(
+                    weight, block_size=blk, fmt=fp8_config.format, out_dtype=dt
+                )
+                x_dq = quantize_dequantize_fp8_tilewise(
+                    x, block_size=blk, fmt=fp8_config.format, out_dtype=dt
+                )
+            else:
+                g_dq = grad_out_c
+                w_dq = weight if weight.dtype == dt else weight.to(dt)
+                x_dq = x if x.dtype == dt else x.to(dt)
+            grad_x = F.grouped_mm(g_dq, w_dq.transpose(1, 2), offs)
+            if grad_x.dtype != x.dtype:
+                grad_x = grad_x.to(x.dtype)
+            grad_w = grad_w_fn(x_dq, g_dq, offs, weight.shape[0])
+            if grad_w.dtype != weight.dtype:
+                grad_w = grad_w.to(weight.dtype)
+        return grad_x, grad_w, None, None
+
+
 class _GroupedMMFrozenWeight(Function):
     """Grouped GEMM for frozen expert bases: omits activation save and Triton ``grad_w``."""
 
@@ -1242,6 +1302,74 @@ class MoE(Module):
             out = out + self.experts[local](flat) * routing_w[:, local : local + 1]
         return out
 
+    def _can_use_grouped_fp8_cuda(self, x) -> bool:
+        if (
+            _is_tracing_or_compiling(x)
+            or x.device.type != "cuda"
+            or self.world != 1
+            or not self.gated
+            or self.bias
+            or self.local_experts < 2
+            or _get_triton_grouped_grad_w() is None
+        ):
+            return False
+        cfg = self.fp8_config
+        if cfg is None or not getattr(cfg, "enabled", True):
+            return False
+        blk = min(cfg.block_size, cfg.weight_block_size)
+        if self.ffn_hidden % blk != 0:
+            return False
+        if self.packed:
+            return True
+        from .fp8_training import FP8Linear
+
+        return all(
+            isinstance(e.gate, (Linear, FP8Linear))
+            and isinstance(e.fc1, (Linear, FP8Linear))
+            and isinstance(e.fc2, (Linear, FP8Linear))
+            for e in self.experts
+        )
+
+    def _forward_grouped_fp8_cuda(self, flat, weights, indices):
+        tokens = flat.shape[0]
+        flat_e = indices.reshape(-1)
+        flat_w = weights.reshape(-1)
+        order = tp.argsort(flat_e)
+        sorted_e = flat_e.index_select(0, order)
+        tok_ids = (tp.arange(tokens * self.top_k, device=flat.device) // self.top_k).index_select(
+            0, order
+        )
+        sorted_w = flat_w.index_select(0, order)
+        counts = tp.bincount(sorted_e, minlength=self.num_experts)
+        local_offs = counts.cumsum(0).to(tp.int32)
+        x_sorted = flat.index_select(0, tok_ids)
+        if self.packed:
+            w_gate_up = self.w_gate_up
+            w_down = self.w_down
+        else:
+            w_gate_up = (
+                tp.stack(
+                    [
+                        tp.cat((expert.gate.weight, expert.fc1.weight), dim=0)
+                        for expert in self.experts
+                    ]
+                )
+                .transpose(1, 2)
+                .contiguous()
+            )
+            w_down = (
+                tp.stack([expert.fc2.weight for expert in self.experts])
+                .transpose(1, 2)
+                .contiguous()
+            )
+        gu = _GroupedMMBlockwiseFP8.apply(x_sorted, w_gate_up, local_offs, self.fp8_config)
+        gate_part, up_part = gu.chunk(2, dim=-1)
+        hidden_part = F.silu(gate_part) * up_part
+        y_sorted = _GroupedMMBlockwiseFP8.apply(
+            hidden_part, w_down, local_offs, self.fp8_config
+        ) * sorted_w.to(flat.dtype).unsqueeze(-1)
+        return tp.zeros_like(flat).index_add(0, tok_ids, y_sorted)
+
     def _forward_grouped_cuda(self, flat, weights, indices):
         tokens = flat.shape[0]
         flat_e = indices.reshape(-1)
@@ -1432,20 +1560,31 @@ class MoE(Module):
             return out.reshape(shape)
 
         if use_fp8 and not _is_tracing_or_compiling(flat):
-            # Execute blockwise FP8 expert path locally (and sum across EP if replicated).
-            flat_e = indices.reshape(-1)
-            flat_w = weights.reshape(-1).to(flat.dtype)
-            tok_ids = tp.arange(flat.shape[0] * self.top_k, device=flat.device) // self.top_k
-            mask = (flat_e >= self.expert_start) & (flat_e < self.expert_start + self.local_experts)
-            sel = mask.nonzero().reshape(-1)
-            if sel.numel() == 0:
-                out = tp.zeros_like(flat)
+            if self._can_use_grouped_fp8_cuda(flat):
+                out = self._forward_grouped_fp8_cuda(flat, weights, indices)
             else:
-                sel_tok = tok_ids.index_select(0, sel)
-                sel_local_e = flat_e.index_select(0, sel) - self.expert_start
-                sel_w = flat_w.index_select(0, sel)
-                y_sel = self._run_local_expert_slots(flat.index_select(0, sel_tok), sel_local_e)
-                out = tp.zeros_like(flat).index_add(0, sel_tok, y_sel * sel_w.unsqueeze(-1))
+                # Execute blockwise FP8 expert path locally (and sum across EP if replicated).
+                flat_e = indices.reshape(-1)
+                flat_w = weights.reshape(-1).to(flat.dtype)
+                tok_ids = tp.arange(flat.shape[0] * self.top_k, device=flat.device) // self.top_k
+                if self.world == 1:
+                    y_sel = self._run_local_expert_slots(flat.index_select(0, tok_ids), flat_e)
+                    out = tp.zeros_like(flat).index_add(0, tok_ids, y_sel * flat_w.unsqueeze(-1))
+                else:
+                    mask = (flat_e >= self.expert_start) & (
+                        flat_e < self.expert_start + self.local_experts
+                    )
+                    sel = mask.nonzero().reshape(-1)
+                    if sel.numel() == 0:
+                        out = tp.zeros_like(flat)
+                    else:
+                        sel_tok = tok_ids.index_select(0, sel)
+                        sel_local_e = flat_e.index_select(0, sel) - self.expert_start
+                        sel_w = flat_w.index_select(0, sel)
+                        y_sel = self._run_local_expert_slots(
+                            flat.index_select(0, sel_tok), sel_local_e
+                        )
+                        out = tp.zeros_like(flat).index_add(0, sel_tok, y_sel * sel_w.unsqueeze(-1))
         elif _is_tracing_or_compiling(flat):
             out = self._forward_static_compile(flat, weights, indices)
         elif self._can_use_grouped_cuda(flat):

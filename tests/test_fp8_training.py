@@ -159,3 +159,44 @@ def test_fp8_moe_and_step_executor_convergence(device: str) -> None:
         del model, opt, executor, x, y
         gc.collect()
         tp.cuda.empty_cache()
+
+
+@pytest.mark.skipif(not tp.cuda.is_available(), reason="CUDA required")
+def test_cuda_triton_fp8_quantize_bit_exact_and_bf16_grouped_moe() -> None:
+    tp.manual_seed(41)
+    x = tp.randn((24, 128), device="cuda", dtype=tp.float32) * 2.5
+    for fmt, fp8_dt, fp8_max in (
+        ("e4m3fn", tp.float8_e4m3fn, 448.0),
+        ("e5m2", tp.float8_e5m2, 57344.0),
+    ):
+        q_tri, s_tri, orig_k = quantize_fp8_tilewise(x, block_size=64, fmt=fmt)
+        assert orig_k == 128
+        blk = x.reshape(24, 2, 64)
+        s_ref = blk.abs().amax(dim=-1).clamp(min=1e-12) / fp8_max
+        q_ref = (blk / s_ref.unsqueeze(-1)).clamp(-fp8_max, fp8_max).reshape(24, 128).to(fp8_dt)
+        assert float((s_tri - s_ref).abs().max().item()) < 1e-6
+        assert bool((q_tri.view(tp.uint8) == q_ref.view(tp.uint8)).all().item())
+
+    fp8_cfg = FP8Config(block_size=64, weight_block_size=64)
+    moe = MoE(
+        hidden=128,
+        num_experts=4,
+        top_k=2,
+        ffn_hidden=128,
+        activation="silu",
+        gated=True,
+        bias=False,
+        fp8_config=fp8_cfg,
+        device="cuda",
+        dtype=tp.bfloat16,
+    )
+    convert_linear_to_fp8(moe, config=fp8_cfg, skip_names=("gate",))
+    inp = tp.randn((2, 16, 128), device="cuda", dtype=tp.bfloat16, requires_grad=True)
+    out = moe(inp)
+    assert tuple(out.shape) == (2, 16, 128)
+    assert bool(tp.isfinite(out.float()).all().item())
+    out.float().pow(2).mean().backward()
+    assert inp.grad is not None and bool(tp.isfinite(inp.grad.float()).all().item())
+    del moe, inp, out, x
+    gc.collect()
+    tp.cuda.empty_cache()
