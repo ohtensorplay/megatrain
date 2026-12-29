@@ -431,16 +431,13 @@ def chunk_gated_delta_rule(
         o_t = q_t^T S_t
 
     evaluated a chunk at a time. On CUDA/DCU devices with native fused GDN kernels,
-    delegates to :func:`tensorplay.nn.modules.gated_delta.chunk_gated_delta_rule_fast`
+    delegates to :func:`tensorplay.nn.functional.chunk_gated_delta_rule_fast`
     (fused decay + LDS triangular inverse + C++ MFMA/Tensor-Core chunk scan with exact
     FP32 recurrent state); on CPU or older builds, uses the exact bottom-up 2x2 block
     Schur complement fallback.
     """
     if getattr(q.device, "type", None) == "cuda":
-        try:
-            from tensorplay.nn.modules.gated_delta import chunk_gated_delta_rule_fast
-        except ImportError:
-            chunk_gated_delta_rule_fast = None
+        chunk_gated_delta_rule_fast = getattr(F, "chunk_gated_delta_rule_fast", None)
         if chunk_gated_delta_rule_fast is not None:
             return chunk_gated_delta_rule_fast(
                 q,

@@ -3,7 +3,7 @@
 """Modular pure-TensorPlay model definitions shared across Mega runtimes.
 
 Subpackages:
-- ``mega_models.llm``: Rotary embeddings, FP8 blockwise dequantization
+- ``mega_models.llm``: Rotary embeddings, FP8 blockwise dequantization, GatedDeltaNet, KimiDeltaAttention, GatedRMSNorm
 - ``mega_models.vision``: UniversalVisionTower (incl. 5D Conv3d ViT), UniversalAudioTower
 - ``mega_models.diffusion``: DiT, UNet2D, AutoencoderKL, BlockDiffusionLM, Avatar, diffusion caches
 - ``mega_models.embodied``: VLA, WorldModel, AsymmetricActorCritic, JEPA, LatentCEMPlanner

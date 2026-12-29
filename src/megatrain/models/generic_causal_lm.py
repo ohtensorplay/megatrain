@@ -34,7 +34,9 @@ from mega_spec.geometry import CausalLMGeometry
 
 from ..pipeline import StagePlacement
 from .mtp import MTPOutput, MultiTokenPredictionHead, load_mtp_weights
-from .qwen4 import chunk_gated_delta_rule
+from .qwen4 import chunk_gated_delta_rule as _qwen4_chunk_gated_delta_rule
+
+chunk_gated_delta_rule = getattr(F, "chunk_gated_delta_rule_fast", _qwen4_chunk_gated_delta_rule)
 
 GenericCausalLMConfig = CausalLMGeometry
 GenericTrainingRotary = RotaryCache

@@ -84,7 +84,13 @@ def test_mega_models_subpackages_import_and_forward() -> None:
 
     from mega_models.diffusion import UniversalDiTModel, UniversalUNet2D
     from mega_models.embodied import AsymmetricActorCritic
-    from mega_models.llm import RotaryCache, dequantize_fp8_blockwise
+    from mega_models.llm import (
+        GatedDeltaNet,
+        GatedRMSNorm,
+        KimiDeltaAttention,
+        RotaryCache,
+        dequantize_fp8_blockwise,
+    )
     from mega_models.physics import UniversalNeuralOperator
     from mega_spec.diffusion import DiTGeometry, UNet2DGeometry
     from mega_spec.embodied import LocomotionPolicyGeometry
@@ -100,6 +106,14 @@ def test_mega_models_subpackages_import_and_forward() -> None:
     q2, k2 = rotary.apply_qk(q, k, pos)
     assert tuple(q2.shape) == tuple(q.shape) and tuple(k2.shape) == tuple(k.shape)
     assert callable(dequantize_fp8_blockwise)
+
+    # Linear-attention LLM modules
+    g_norm = GatedRMSNorm(8, activation="silu")
+    assert tuple(g_norm(tp.randn((1, 4, 8)), tp.randn((1, 4, 8))).shape) == (1, 4, 8)
+    gdn = GatedDeltaNet(hidden_size=32, num_v_heads=4, num_k_heads=2, head_k_dim=8, head_v_dim=8)
+    assert tuple(gdn(tp.randn((1, 6, 32))).shape) == (1, 6, 32)
+    kda = KimiDeltaAttention(hidden_size=32, num_heads=4, head_dim=8)
+    assert tuple(kda(tp.randn((1, 6, 32))).shape) == (1, 6, 32)
 
     # DiT
     dit = UniversalDiTModel(

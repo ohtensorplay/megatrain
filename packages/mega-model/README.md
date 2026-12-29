@@ -33,7 +33,7 @@ Importable without `tensorplay`, GPU drivers, or any serving/training runtime:
 
 Depends only on `tensorplay` and `mega_spec` (zero serving gateway, Triton, or training-loop coupling):
 
-- `mega_models.llm` — `RotaryCache`, `rope_permutation`, `dequantize_fp8_blockwise`
+- `mega_models.llm` — `RotaryCache`, `rope_permutation`, `dequantize_fp8_blockwise`, `GatedDeltaNet`, `KimiDeltaAttention`, `GatedRMSNorm`
 - `mega_models.vision` — `UniversalVisionTower` (4-D ViT + native 5-D `Conv3d` spatiotemporal patch tubes + dynamic positional embedding adaptation), `UniversalAudioTower`, safetensors loader
 - `mega_models.diffusion` — `UniversalDiTModel` (using unified `tp.accelerator.Graph`), `UniversalUNet2D`, `UniversalAutoencoderKL`, `UniversalBlockDiffusionLM`, `AvatarFlowModel`, `UnifiedDiffusionScheduler`, and `mega_models.diffusion.cache`
 - `mega_models.embodied` — `ActionFlowExpert`, `UniversalVLAModel`, `UniversalWorldModel`, `AsymmetricActorCritic`, `ActionConditionedJEPA`, `LatentCEMPlanner`
