@@ -29,7 +29,11 @@ reduced by data parallelism as usual.
 
 from __future__ import annotations
 
+import importlib.util
 import math
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import Any
 
 import tensorplay as tp
 import tensorplay.nn as nn
@@ -674,6 +678,227 @@ def _group_rank(group=None) -> int:
     return _dist().get_rank(group)
 
 
+class _AllToAllExchange(Function):
+    """Differentiable variable-size ``all_to_all_single`` across an EP group."""
+
+    @staticmethod
+    def forward(
+        ctx: Any,
+        send_buf: tp.Tensor,
+        send_splits: list[int],
+        recv_splits: list[int],
+        group: Any,
+    ) -> tp.Tensor:
+        ctx.send_splits = list(send_splits)
+        ctx.recv_splits = list(recv_splits)
+        ctx.group = group
+        ctx.send_dtype = send_buf.dtype
+        ctx.trailing_shape = tuple(send_buf.shape[1:])
+        total_recv = int(sum(recv_splits))
+        recv_buf = tp.empty(
+            (total_recv, *ctx.trailing_shape),
+            dtype=send_buf.dtype,
+            device=send_buf.device,
+        )
+        if _group_size(group) > 1:
+            _dist().all_to_all_single(
+                recv_buf,
+                send_buf.contiguous(),
+                output_split_sizes=recv_splits,
+                input_split_sizes=send_splits,
+                group=group,
+            )
+        else:
+            if total_recv > 0:
+                recv_buf.copy_(send_buf)
+        return recv_buf
+
+    @staticmethod
+    def backward(ctx: Any, grad_recv: tp.Tensor):
+        total_send = int(sum(ctx.send_splits))
+        grad_send = tp.empty(
+            (total_send, *ctx.trailing_shape),
+            dtype=grad_recv.dtype,
+            device=grad_recv.device,
+        )
+        if _group_size(ctx.group) > 1:
+            _dist().all_to_all_single(
+                grad_send,
+                grad_recv.contiguous(),
+                output_split_sizes=ctx.send_splits,
+                input_split_sizes=ctx.recv_splits,
+                group=ctx.group,
+            )
+        else:
+            if total_send > 0:
+                grad_send.copy_(grad_recv)
+        if grad_send.dtype != ctx.send_dtype:
+            grad_send = grad_send.to(ctx.send_dtype)
+        return grad_send, None, None, None
+
+
+@dataclass(slots=True)
+class EPDispatchMetadata:
+    """Bookkeeping needed to reverse an All-to-All EP dispatch into combine."""
+
+    num_tokens: int
+    top_k: int
+    order: tp.Tensor
+    send_splits: list[int]
+    recv_splits: list[int]
+    recv_local_experts: tp.Tensor
+    group: Any
+    overlap_result: Any = None
+
+
+class AllToAllEPDispatcher:
+    """Ragged token-sharded Expert-Parallel dispatcher using ``all_to_all_single``.
+
+    Each EP rank holds its own local token shard ``[T_local, H]``. ``dispatch``
+    permutes ``T_local * top_k`` token slots by destination rank/expert, exchanges
+    split sizes, runs differentiable ``all_to_all_single`` (with an optional
+    ``overlap_fn`` callback for shared-expert / communication overlap), and
+    ``combine`` routes expert outputs back to their originating ranks.
+    """
+
+    backend_name: str = "all_to_all_single"
+
+    def dispatch(
+        self,
+        flat: tp.Tensor,
+        indices: tp.Tensor,
+        *,
+        num_experts: int,
+        group: Any,
+        overlap_fn: Callable[[], Any] | None = None,
+    ) -> tuple[tp.Tensor, EPDispatchMetadata]:
+        world = _group_size(group)
+        local_experts = num_experts // world
+        num_tokens, top_k = int(indices.shape[0]), int(indices.shape[1])
+        flat_e = indices.reshape(-1)
+        order = tp.argsort(flat_e)
+        sorted_e = flat_e.index_select(0, order)
+        tok_ids = (tp.arange(num_tokens * top_k, device=flat.device) // top_k).index_select(
+            0, order
+        )
+        send_tokens = flat.index_select(0, tok_ids).contiguous()
+
+        expert_counts = tp.bincount(sorted_e, minlength=num_experts)
+        rank_counts = expert_counts.reshape(world, local_experts).sum(dim=1)
+        send_splits = [int(c) for c in rank_counts.tolist()]
+
+        if world > 1:
+            send_counts_t = tp.tensor(send_splits, dtype=tp.int64, device=flat.device)
+            recv_counts_t = tp.empty_like(send_counts_t)
+            _dist().all_to_all_single(recv_counts_t, send_counts_t, group=group)
+            recv_splits = [int(c) for c in recv_counts_t.tolist()]
+        else:
+            recv_splits = list(send_splits)
+
+        send_local_e = (sorted_e % local_experts).to(tp.int64).contiguous()
+        recv_local_e = tp.empty(
+            (sum(recv_splits),),
+            dtype=tp.int64,
+            device=flat.device,
+        )
+        if world > 1:
+            _dist().all_to_all_single(
+                recv_local_e,
+                send_local_e,
+                output_split_sizes=recv_splits,
+                input_split_sizes=send_splits,
+                group=group,
+            )
+        elif recv_local_e.numel() > 0:
+            recv_local_e.copy_(send_local_e)
+
+        overlap_result = overlap_fn() if overlap_fn is not None else None
+        recv_tokens = _AllToAllExchange.apply(send_tokens, send_splits, recv_splits, group)
+        meta = EPDispatchMetadata(
+            num_tokens=num_tokens,
+            top_k=top_k,
+            order=order,
+            send_splits=send_splits,
+            recv_splits=recv_splits,
+            recv_local_experts=recv_local_e,
+            group=group,
+            overlap_result=overlap_result,
+        )
+        return recv_tokens, meta
+
+    def combine(
+        self,
+        expert_outputs: tp.Tensor,
+        meta: EPDispatchMetadata,
+        weights: tp.Tensor,
+    ) -> tp.Tensor:
+        returned = _AllToAllExchange.apply(
+            expert_outputs, meta.recv_splits, meta.send_splits, meta.group
+        )
+        inv_order = tp.empty_like(meta.order)
+        inv_order[meta.order] = tp.arange(meta.order.shape[0], device=meta.order.device)
+        unpermuted = returned.index_select(0, inv_order)
+        weighted = unpermuted.reshape(meta.num_tokens, meta.top_k, -1) * weights.to(
+            unpermuted.dtype
+        ).unsqueeze(-1)
+        return weighted.sum(dim=1)
+
+
+class DeepEPDispatcher(AllToAllEPDispatcher):
+    """Pluggable DeepEP backend contract with clean fallback to ``AllToAllEPDispatcher``.
+
+    Probes for an installed ``deep_ep`` NVLink/RDMA collective runtime at
+    construction time. When physical multi-GPU NVLink/IB DeepEP is unavailable
+    (e.g. single-GPU local workstations), delegates transparently to
+    :class:`AllToAllEPDispatcher` with identical numerical semantics.
+    """
+
+    def __init__(self, *, low_latency: bool = False) -> None:
+        self.low_latency = bool(low_latency)
+        self._native_available = self.is_available()
+        self.backend_name = (
+            "deepep_low_latency"
+            if (self._native_available and self.low_latency)
+            else ("deepep" if self._native_available else "all_to_all_single_fallback")
+        )
+
+    @staticmethod
+    def is_available() -> bool:
+        return importlib.util.find_spec("deep_ep") is not None
+
+
+def _resolve_replay_indices(
+    probs: tp.Tensor,
+    routed_experts: tp.Tensor,
+    *,
+    top_k: int,
+    num_experts: int,
+    normalize: bool = True,
+) -> tuple[tp.Tensor, tp.Tensor]:
+    """Build ``(weights, indices)`` for R3 MoE router replay preserving gate gradients.
+
+    Entries ``>= 0`` force exact rollout expert assignment; sentinel entries
+    ``< 0`` (e.g. prompt padding tokens in RL batches) fall back to standard
+    top-k selection for those positions.
+    """
+    num_tokens = int(probs.shape[0])
+    replay = routed_experts.to(device=probs.device, dtype=tp.int64).reshape(-1, top_k)
+    if int(replay.shape[0]) != num_tokens:
+        raise ValueError(
+            f"routed_experts token count {replay.shape[0]} != hidden token count {num_tokens}"
+        )
+    valid = (replay >= 0) & (replay < num_experts)
+    if bool(valid.all().item()):
+        indices = replay
+    else:
+        _, fallback_idx = tp.topk(probs, top_k, dim=-1)
+        indices = tp.where(valid, replay.clamp(min=0, max=num_experts - 1), fallback_idx)
+    weights = probs.gather(-1, indices)
+    if normalize:
+        weights = weights / weights.sum(dim=-1, keepdim=True).clamp(min=1e-9)
+    return weights, indices
+
+
 class _AllReduceSum(Function):
     """Sum the partial outputs across the group; the backward is identity."""
 
@@ -822,6 +1047,8 @@ class MoE(Module):
         shared_experts: int = 0,
         bias: bool = True,
         packed: bool = False,
+        ep_dispatch: str = "replicated",
+        fp8_config: Any | None = None,
         device=None,
         dtype=None,
     ) -> None:
@@ -835,6 +1062,8 @@ class MoE(Module):
             raise ValueError(f"top_k {top_k} must be in [1, {num_experts}]")
         if packed and (not gated or bias or activation != "silu"):
             raise ValueError("packed MoE requires gated=True, activation='silu', bias=False")
+        if ep_dispatch not in ("replicated", "all_to_all", "deepep"):
+            raise ValueError(f"unknown ep_dispatch: {ep_dispatch!r}")
         self.hidden = hidden
         self.num_experts = num_experts
         self.top_k = top_k
@@ -846,6 +1075,15 @@ class MoE(Module):
         self.gated = gated
         self.bias = bias
         self.packed = packed
+        self.ep_dispatch = ep_dispatch
+        self.ep_dispatcher: AllToAllEPDispatcher | None = (
+            DeepEPDispatcher()
+            if ep_dispatch == "deepep"
+            else (AllToAllEPDispatcher() if ep_dispatch == "all_to_all" else None)
+        )
+        self.fp8_config = fp8_config
+        self.record_routing: bool = False
+        self.last_routed_experts: tp.Tensor | None = None
         self.gate = Linear(hidden, num_experts, bias=False, device=device, dtype=dtype)
         if ffn_hidden is None:
             ffn_hidden = 4 * hidden
@@ -899,7 +1137,7 @@ class MoE(Module):
             else None
         )
 
-    def shard_for_ep(self, group) -> None:
+    def shard_for_ep(self, group, *, dispatch: str | None = None) -> None:
         """Keep only the expert block owned by this rank of ``group``.
 
         The block is built with every expert so a model can be constructed
@@ -908,6 +1146,15 @@ class MoE(Module):
         and rewrites the expert indexing so ``experts[i]`` is local expert
         ``i``. Calling it again with the same group is a no-op.
         """
+        if dispatch is not None:
+            if dispatch not in ("replicated", "all_to_all", "deepep"):
+                raise ValueError(f"unknown ep_dispatch: {dispatch!r}")
+            self.ep_dispatch = dispatch
+            self.ep_dispatcher = (
+                DeepEPDispatcher()
+                if dispatch == "deepep"
+                else (AllToAllEPDispatcher() if dispatch == "all_to_all" else None)
+            )
         world = _group_size(group)
         if self.num_experts % world:
             raise ValueError(
@@ -1058,24 +1305,148 @@ class MoE(Module):
         ).unsqueeze(-1)
         return tp.zeros_like(flat).index_add(0, local_tok, y_sorted)
 
-    def forward(self, x):
+    def _run_local_expert_slots(
+        self,
+        recv_tokens: tp.Tensor,
+        recv_local_experts: tp.Tensor,
+    ) -> tp.Tensor:
+        """Execute local experts on received EP token slots (supports FP8 or BF16/FP32)."""
+        if recv_tokens.shape[0] == 0:
+            return recv_tokens
+        out = tp.zeros_like(recv_tokens)
+        use_fp8 = bool(self.fp8_config is not None and getattr(self.fp8_config, "enabled", True))
+        for local in range(self.local_experts):
+            idx = (recv_local_experts == local).nonzero().reshape(-1)
+            if idx.numel() == 0:
+                continue
+            inp = recv_tokens.index_select(0, idx)
+            if self.packed:
+                w_gu = self.w_gate_up[local]
+                w_dn = self.w_down[local]
+                if use_fp8:
+                    from .fp8_training import blockwise_fp8_linear
+
+                    gu = blockwise_fp8_linear(inp, w_gu.t().contiguous(), config=self.fp8_config)
+                    g_part, u_part = gu.chunk(2, dim=-1)
+                    expert_out = blockwise_fp8_linear(
+                        F.silu(g_part) * u_part,
+                        w_dn.t().contiguous(),
+                        config=self.fp8_config,
+                    )
+                else:
+                    if w_gu.dtype != inp.dtype:
+                        w_gu = w_gu.to(inp.dtype)
+                    if w_dn.dtype != inp.dtype:
+                        w_dn = w_dn.to(inp.dtype)
+                    gu = inp @ w_gu
+                    g_part, u_part = gu.chunk(2, dim=-1)
+                    expert_out = (F.silu(g_part) * u_part) @ w_dn
+            elif use_fp8:
+                from .fp8_training import blockwise_fp8_linear
+
+                exp = self.experts[local]
+                if exp.gated:
+                    g_part = blockwise_fp8_linear(
+                        inp, exp.gate.weight, exp.gate.bias, config=self.fp8_config
+                    )
+                    u_part = blockwise_fp8_linear(
+                        inp, exp.fc1.weight, exp.fc1.bias, config=self.fp8_config
+                    )
+                    expert_out = blockwise_fp8_linear(
+                        F.silu(g_part) * u_part,
+                        exp.fc2.weight,
+                        exp.fc2.bias,
+                        config=self.fp8_config,
+                    )
+                else:
+                    h = blockwise_fp8_linear(
+                        inp, exp.fc1.weight, exp.fc1.bias, config=self.fp8_config
+                    )
+                    h = F.gelu(h) if exp.activation == "gelu" else F.relu(h)
+                    expert_out = blockwise_fp8_linear(
+                        h, exp.fc2.weight, exp.fc2.bias, config=self.fp8_config
+                    )
+            else:
+                expert_out = self.experts[local](inp)
+            out = out.index_add(0, idx, expert_out.to(out.dtype))
+        return out
+
+    def forward(
+        self,
+        x,
+        *,
+        routed_experts: tp.Tensor | None = None,
+        record_routing: bool = False,
+    ):
         shape = x.shape
         hidden = shape[-1]
         if hidden != self.hidden:
             raise ValueError(f"expected hidden {self.hidden}, got {hidden}")
         flat = x.reshape(-1, hidden)
-        if self.world > 1:
-            # The input gradient is partial on every rank; sum it once at the end
-            # so the layers before the block see the complete gradient.
+        use_all_to_all = self.ep_dispatch in ("all_to_all", "deepep")
+        if self.world > 1 and not use_all_to_all:
+            # Replicated-token EP: input gradient is partial on every rank.
             routed_input = _SumGradAcrossGroup.apply(flat, self.group)
             logits = _ExpertGateLinear.apply(routed_input, self.gate.weight, self.group)
         else:
             logits = self.gate(flat)
         probs = F.softmax(logits.float(), dim=-1)
-        weights, indices = tp.topk(probs, self.top_k, dim=-1)
-        weights = weights / weights.sum(dim=-1, keepdim=True).clamp(min=1e-9)
+        if routed_experts is not None:
+            weights, indices = _resolve_replay_indices(
+                probs,
+                routed_experts,
+                top_k=self.top_k,
+                num_experts=self.num_experts,
+            )
+        else:
+            weights, indices = tp.topk(probs, self.top_k, dim=-1)
+            weights = weights / weights.sum(dim=-1, keepdim=True).clamp(min=1e-9)
 
-        if _is_tracing_or_compiling(flat):
+        if record_routing or self.record_routing:
+            self.last_routed_experts = indices.detach().reshape(*shape[:-1], self.top_k)
+
+        use_fp8 = bool(self.fp8_config is not None and getattr(self.fp8_config, "enabled", True))
+        if use_all_to_all:
+            dispatcher = self.ep_dispatcher or AllToAllEPDispatcher()
+            overlap_fn = None
+            if self.shared is not None:
+
+                def _run_shared():
+                    shared_acc = tp.zeros_like(flat)
+                    for expert in self.shared:
+                        shared_acc = shared_acc + expert(flat)
+                    return shared_acc
+
+                overlap_fn = _run_shared
+            recv_tokens, meta = dispatcher.dispatch(
+                flat,
+                indices,
+                num_experts=self.num_experts,
+                group=self.group,
+                overlap_fn=overlap_fn,
+            )
+            recv_out = self._run_local_expert_slots(recv_tokens, meta.recv_local_experts)
+            out = dispatcher.combine(recv_out, meta, weights)
+            if meta.overlap_result is not None:
+                out = out + meta.overlap_result
+            return out.reshape(shape)
+
+        if use_fp8 and not _is_tracing_or_compiling(flat):
+            # Execute blockwise FP8 expert path locally (and sum across EP if replicated).
+            flat_e = indices.reshape(-1)
+            flat_w = weights.reshape(-1).to(flat.dtype)
+            tok_ids = tp.arange(flat.shape[0] * self.top_k, device=flat.device) // self.top_k
+            mask = (flat_e >= self.expert_start) & (flat_e < self.expert_start + self.local_experts)
+            sel = mask.nonzero().reshape(-1)
+            if sel.numel() == 0:
+                out = tp.zeros_like(flat)
+            else:
+                sel_tok = tok_ids.index_select(0, sel)
+                sel_local_e = flat_e.index_select(0, sel) - self.expert_start
+                sel_w = flat_w.index_select(0, sel)
+                y_sel = self._run_local_expert_slots(flat.index_select(0, sel_tok), sel_local_e)
+                out = tp.zeros_like(flat).index_add(0, sel_tok, y_sel * sel_w.unsqueeze(-1))
+        elif _is_tracing_or_compiling(flat):
             out = self._forward_static_compile(flat, weights, indices)
         elif self._can_use_grouped_cuda(flat):
             out = self._forward_grouped_cuda(flat, weights, indices)

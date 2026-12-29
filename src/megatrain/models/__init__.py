@@ -65,6 +65,7 @@ _EXPORTS = {
     "PortableRotaryCache": ".generic_causal_lm",
     "ProprioSpec": ".generic_vla",
     "Qwen4ForCausalLM": ".qwen4",
+    "Qwen4ForTraining": ".qwen4",
     "Qwen4PLEEmbedding": ".qwen4",
     "Qwen4PerLayerLexicalEmbedding": ".qwen4",
     "Qwen4TextConfig": ".qwen4",

@@ -205,8 +205,9 @@ class PipelineRunner:
                 f"{self.world} ranks; add or remove split points"
             )
         self.stage = self.pipe.build_stage(self.rank, device=device, group=self.group)
-        if schedule != "1f1b":
+        if schedule not in ("1f1b", "interleaved_1f1b", "dualpipe", "gpipe"):
             raise ValueError(f"unknown pipeline schedule: {schedule!r}")
+        self.schedule_name = schedule
         self.loss_fn = loss_fn
         self.schedule = Schedule1F1B(
             self.stage,
@@ -424,10 +425,299 @@ def run_two_stage_1f1b(
     return results
 
 
+@dataclass(frozen=True, slots=True)
+class ScheduleStep:
+    """One scheduled forward or backward microbatch action on a virtual stage."""
+
+    phase: str  # "F" or "B"
+    stage_idx: int
+    microbatch_idx: int
+    virtual_chunk: int = 0
+    direction: int = 0  # 0 = forward stream (0->S-1), 1 = reverse stream (S-1->0)
+
+
+def build_pipeline_schedule_plan(
+    schedule: str,
+    num_stages: int,
+    n_microbatches: int,
+    *,
+    chunks_per_stage: int = 1,
+) -> list[ScheduleStep]:
+    """Build a deterministic execution plan for ``1f1b``, ``interleaved_1f1b``, or ``dualpipe``."""
+    if num_stages < 2:
+        raise ValueError(f"num_stages must be >= 2, got {num_stages}")
+    if n_microbatches < 1:
+        raise ValueError(f"n_microbatches must be >= 1, got {n_microbatches}")
+    if schedule == "gpipe":
+        steps = [ScheduleStep("F", s, m) for m in range(n_microbatches) for s in range(num_stages)]
+        steps.extend(
+            ScheduleStep("B", s, m)
+            for m in range(n_microbatches)
+            for s in reversed(range(num_stages))
+        )
+        return steps
+    if schedule == "1f1b":
+        # Warmup up to num_stages microbatches, then 1F1B steady state, then cooldown.
+        steps = []
+        warmup = min(num_stages, n_microbatches)
+        for m in range(warmup):
+            for s in range(num_stages):
+                steps.append(ScheduleStep("F", s, m))
+        next_fwd = warmup
+        for m_bwd in range(n_microbatches):
+            for s in reversed(range(num_stages)):
+                steps.append(ScheduleStep("B", s, m_bwd))
+            if next_fwd < n_microbatches:
+                for s in range(num_stages):
+                    steps.append(ScheduleStep("F", s, next_fwd))
+                next_fwd += 1
+        return steps
+    if schedule == "interleaved_1f1b":
+        if chunks_per_stage < 2:
+            raise ValueError("interleaved_1f1b requires chunks_per_stage >= 2")
+        total_vstages = num_stages * chunks_per_stage
+        steps = []
+        warmup = min(num_stages, n_microbatches)
+        # Process virtual chunks round-robin across physical stages (chunk 0..V-1).
+        for m in range(warmup):
+            for v in range(chunks_per_stage):
+                for s in range(num_stages):
+                    steps.append(ScheduleStep("F", v * num_stages + s, m, virtual_chunk=v))
+        next_fwd = warmup
+        for m_bwd in range(n_microbatches):
+            for v in reversed(range(chunks_per_stage)):
+                for s in reversed(range(num_stages)):
+                    steps.append(ScheduleStep("B", v * num_stages + s, m_bwd, virtual_chunk=v))
+            if next_fwd < n_microbatches:
+                for v in range(chunks_per_stage):
+                    for s in range(num_stages):
+                        steps.append(
+                            ScheduleStep("F", v * num_stages + s, next_fwd, virtual_chunk=v)
+                        )
+                next_fwd += 1
+        assert all(0 <= st.stage_idx < total_vstages for st in steps)
+        return steps
+    if schedule == "dualpipe":
+        # Bidirectional DualPipe: split microbatches into even (dir=0: 0->S-1) and
+        # odd (dir=1: S-1->0) streams, interleaving forward and backward steps to
+        # halve pipeline bubbles while preserving exact gradient accumulation.
+        steps = []
+        fwd_stream = [m for m in range(n_microbatches) if m % 2 == 0]
+        rev_stream = [m for m in range(n_microbatches) if m % 2 == 1]
+        max_pairs = max(len(fwd_stream), len(rev_stream))
+        for i in range(max_pairs):
+            if i < len(fwd_stream):
+                m0 = fwd_stream[i]
+                for s in range(num_stages):
+                    steps.append(ScheduleStep("F", s, m0, direction=0))
+            if i < len(rev_stream):
+                m1 = rev_stream[i]
+                for s in range(num_stages):
+                    steps.append(ScheduleStep("F", s, m1, direction=1))
+            if i < len(fwd_stream):
+                m0 = fwd_stream[i]
+                for s in reversed(range(num_stages)):
+                    steps.append(ScheduleStep("B", s, m0, direction=0))
+            if i < len(rev_stream):
+                m1 = rev_stream[i]
+                for s in reversed(range(num_stages)):
+                    steps.append(ScheduleStep("B", s, m1, direction=1))
+        return steps
+    raise ValueError(f"unknown pipeline schedule: {schedule!r}")
+
+
+def _move_boundary_tensor(tensor: tp.Tensor, dst_device: tp.device | None) -> tp.Tensor:
+    if dst_device is None or tensor.device == dst_device:
+        return tensor.detach().clone().requires_grad_(True)
+    src = tensor.detach()
+    if not src.is_contiguous():
+        src = src.contiguous()
+    return src.to(dst_device, non_blocking=True).requires_grad_(True)
+
+
+def _execute_stage_schedule(
+    stages: Sequence[Callable[[Any], tp.Tensor]],
+    microbatches: Sequence[Any],
+    loss_fn: Callable[[tp.Tensor, Any], tuple[tp.Tensor, Any]],
+    *,
+    schedule: str,
+    num_physical_stages: int,
+    chunks_per_stage: int = 1,
+    devices: Sequence[Any] | None = None,
+    autocast_device: str | None = None,
+    autocast_dtype: Any = tp.bfloat16,
+    autocast_enabled: bool = False,
+) -> tuple[list[tuple[tp.Tensor, Any]], dict[str, int]]:
+    """Run an exact-gradient multi-stage pipeline schedule with bounded live activations."""
+    n_micro = len(microbatches)
+    if n_micro == 0:
+        return [], {"peak_live_activations": 0, "steps": 0}
+    total_stages = len(stages)
+    if total_stages < 2:
+        raise ValueError(f"multi-stage pipeline requires >= 2 stages, got {total_stages}")
+    stage_devs: list[tp.device | None] = (
+        [tp.device(devices[s % len(devices)]) for s in range(total_stages)]
+        if devices
+        else [None] * total_stages
+    )
+
+    def _amp_cm():
+        if autocast_enabled and autocast_device:
+            return tp.amp.autocast(autocast_device, dtype=autocast_dtype, enabled=True)
+        return nullcontext()
+
+    plan = build_pipeline_schedule_plan(
+        schedule,
+        num_physical_stages,
+        n_micro,
+        chunks_per_stage=chunks_per_stage,
+    )
+
+    # Saved stage boundaries keyed by (microbatch_idx, stage_idx):
+    # (stage_input_leaf, stage_output_tensor).
+    saved: dict[tuple[int, int], tuple[tp.Tensor | None, tp.Tensor]] = {}
+    losses: dict[int, tp.Tensor] = {}
+    results: list[tuple[tp.Tensor, Any] | None] = [None] * n_micro
+    grad_handoff: dict[tuple[int, int], tp.Tensor] = {}
+    peak_live = 0
+
+    for step in plan:
+        s = step.stage_idx
+        m = step.microbatch_idx
+        dev = stage_devs[s]
+        ctx_cm = StagePlacement.device_context(dev) if dev is not None else nullcontext()
+
+        if step.phase == "F":
+            if s == 0:
+                inp = microbatches[m]
+                if isinstance(inp, tp.Tensor) and dev is not None and inp.device != dev:
+                    inp = inp.to(dev, non_blocking=True)
+                inp_leaf = None
+            else:
+                _, prev_out = saved[(m, s - 1)]
+                inp = _move_boundary_tensor(prev_out, dev)
+                inp_leaf = inp
+            with ctx_cm, _amp_cm():
+                out = stages[s](inp)
+            saved[(m, s)] = (inp_leaf, out)
+            if len(saved) > peak_live:
+                peak_live = len(saved)
+            if s == total_stages - 1:
+                with ctx_cm, _amp_cm():
+                    loss_m, payload_m = loss_fn(out, microbatches[m])
+                losses[m] = loss_m
+                results[m] = (loss_m.detach(), payload_m)
+        else:
+            inp_leaf, out = saved.pop((m, s))
+            with ctx_cm:
+                if s == total_stages - 1:
+                    loss_m = losses.pop(m)
+                    if loss_m.requires_grad:
+                        loss_m.backward()
+                else:
+                    grad_out = grad_handoff.pop((m, s), None)
+                    if grad_out is not None and out.requires_grad:
+                        if dev is not None and grad_out.device != dev:
+                            grad_out = grad_out.to(dev, non_blocking=True)
+                        tp.autograd.backward([out], [grad_out])
+            if inp_leaf is not None and inp_leaf.grad is not None and s > 0:
+                grad_handoff[(m, s - 1)] = inp_leaf.grad.detach()
+            del inp_leaf, out
+
+    final_results = [r for r in results if r is not None]
+    return final_results, {"peak_live_activations": peak_live, "steps": len(plan)}
+
+
+def run_n_stage_1f1b(
+    stages: Sequence[Callable[[Any], tp.Tensor]],
+    microbatches: Sequence[Any],
+    loss_fn: Callable[[tp.Tensor, Any], tuple[tp.Tensor, Any]],
+    *,
+    devices: Sequence[Any] | None = None,
+    autocast_device: str | None = None,
+    autocast_dtype: Any = tp.bfloat16,
+    autocast_enabled: bool = False,
+) -> tuple[list[tuple[tp.Tensor, Any]], dict[str, int]]:
+    """Run an exact-gradient ``N``-stage 1F1B schedule across ``len(stages) >= 2`` stages."""
+    return _execute_stage_schedule(
+        stages,
+        microbatches,
+        loss_fn,
+        schedule="1f1b",
+        num_physical_stages=len(stages),
+        chunks_per_stage=1,
+        devices=devices,
+        autocast_device=autocast_device,
+        autocast_dtype=autocast_dtype,
+        autocast_enabled=autocast_enabled,
+    )
+
+
+def run_interleaved_1f1b(
+    virtual_stages: Sequence[Callable[[Any], tp.Tensor]],
+    microbatches: Sequence[Any],
+    loss_fn: Callable[[tp.Tensor, Any], tuple[tp.Tensor, Any]],
+    *,
+    num_stages: int,
+    chunks_per_stage: int = 2,
+    devices: Sequence[Any] | None = None,
+    autocast_device: str | None = None,
+    autocast_dtype: Any = tp.bfloat16,
+    autocast_enabled: bool = False,
+) -> tuple[list[tuple[tp.Tensor, Any]], dict[str, int]]:
+    """Run an exact-gradient Interleaved 1F1B schedule with ``chunks_per_stage >= 2``."""
+    if len(virtual_stages) != num_stages * chunks_per_stage:
+        raise ValueError(
+            f"expected {num_stages * chunks_per_stage} virtual stages, got {len(virtual_stages)}"
+        )
+    return _execute_stage_schedule(
+        virtual_stages,
+        microbatches,
+        loss_fn,
+        schedule="interleaved_1f1b",
+        num_physical_stages=num_stages,
+        chunks_per_stage=chunks_per_stage,
+        devices=devices,
+        autocast_device=autocast_device,
+        autocast_dtype=autocast_dtype,
+        autocast_enabled=autocast_enabled,
+    )
+
+
+def run_dualpipe(
+    stages: Sequence[Callable[[Any], tp.Tensor]],
+    microbatches: Sequence[Any],
+    loss_fn: Callable[[tp.Tensor, Any], tuple[tp.Tensor, Any]],
+    *,
+    devices: Sequence[Any] | None = None,
+    autocast_device: str | None = None,
+    autocast_dtype: Any = tp.bfloat16,
+    autocast_enabled: bool = False,
+) -> tuple[list[tuple[tp.Tensor, Any]], dict[str, int]]:
+    """Run an exact-gradient bidirectional DualPipe schedule across ``len(stages) >= 2`` stages."""
+    return _execute_stage_schedule(
+        stages,
+        microbatches,
+        loss_fn,
+        schedule="dualpipe",
+        num_physical_stages=len(stages),
+        chunks_per_stage=1,
+        devices=devices,
+        autocast_device=autocast_device,
+        autocast_dtype=autocast_dtype,
+        autocast_enabled=autocast_enabled,
+    )
+
+
 __all__ = [
     "PipelineRunner",
+    "ScheduleStep",
     "StagePlacement",
     "StageTransfer",
+    "build_pipeline_schedule_plan",
+    "run_dualpipe",
+    "run_interleaved_1f1b",
+    "run_n_stage_1f1b",
     "run_two_stage_1f1b",
     "supports_two_stage_1f1b",
 ]

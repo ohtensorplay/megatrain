@@ -19,6 +19,15 @@ from .checkpoint import (
 )
 from .config import TrainerConfig
 from .executor import MicroBatchItem, StepExecutor, StepMetrics
+from .fp8_training import (
+    FP8Config,
+    FP8Linear,
+    blockwise_fp8_linear,
+    convert_linear_to_fp8,
+    hardware_fp8_supported,
+    quantize_fp8_blockwise,
+    quantize_fp8_tilewise,
+)
 from .kl import KL_ESTIMATORS, approx_kl
 from .losses import (
     LOSS_TYPES,
@@ -29,12 +38,24 @@ from .losses import (
     sft_loss_with_head,
     token_logprobs,
 )
-from .moe import ExpertMLP, MoE, expert_sharded_parameter_names
+from .moe import (
+    AllToAllEPDispatcher,
+    DeepEPDispatcher,
+    EPDispatchMetadata,
+    ExpertMLP,
+    MoE,
+    expert_sharded_parameter_names,
+)
 from .parallel import ParallelContext, ParallelPlan, apply_parallel_plan
 from .pipeline import (
     PipelineRunner,
+    ScheduleStep,
     StagePlacement,
     StageTransfer,
+    build_pipeline_schedule_plan,
+    run_dualpipe,
+    run_interleaved_1f1b,
+    run_n_stage_1f1b,
     run_two_stage_1f1b,
     supports_two_stage_1f1b,
 )
@@ -135,13 +156,18 @@ def __dir__() -> list[str]:
 
 __all__ = [
     "ALIGNMENT_LOSS_TYPES",
+    "AllToAllEPDispatcher",
     "AuxModuleSpec",
     "BaseTrainer",
     "BatchAdapter",
     "DCP_FORMAT_VERSION",
+    "DeepEPDispatcher",
     "DictBatchAdapter",
     "EMAHelper",
+    "EPDispatchMetadata",
     "ExpertMLP",
+    "FP8Config",
+    "FP8Linear",
     "KL_ESTIMATORS",
     "KTOSample",
     "LOSS_TYPES",
@@ -152,12 +178,22 @@ __all__ = [
     "PipelineRunner",
     "PreferenceBatch",
     "PreferenceSample",
+    "ScheduleStep",
     "StagePlacement",
     "StageTransfer",
     "StatelessAdam",
     "StepExecutor",
     "StepMetrics",
     "TensorBatch",
+    "blockwise_fp8_linear",
+    "build_pipeline_schedule_plan",
+    "convert_linear_to_fp8",
+    "hardware_fp8_supported",
+    "quantize_fp8_blockwise",
+    "quantize_fp8_tilewise",
+    "run_dualpipe",
+    "run_interleaved_1f1b",
+    "run_n_stage_1f1b",
     "TrainBatch",
     "TrainRuntime",
     "TrainSample",

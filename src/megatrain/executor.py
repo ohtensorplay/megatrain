@@ -152,6 +152,7 @@ class StepExecutor:
         ema: Any | None = None,
         forward_fn: Callable[[Any], Any] | None = None,
         no_sync_fn: Callable[[], Any] | None = None,
+        fp8_config: Any | None = None,
     ) -> None:
         self.policy = policy
         self.optimizer = optimizer
@@ -162,6 +163,17 @@ class StepExecutor:
         self.ema = ema
         self.forward_fn = forward_fn or (lambda payload: self.policy(payload))
         self.no_sync_fn = no_sync_fn or self._default_no_sync
+
+        self.fp8_config = fp8_config
+        self.fp8_enabled = bool(fp8_config is not None and getattr(fp8_config, "enabled", True))
+        if self.fp8_enabled:
+            from .fp8_training import hardware_fp8_supported
+
+            self.fp8_hardware_native = hardware_fp8_supported(device)
+            self.fp8_block_size = int(getattr(fp8_config, "block_size", 128))
+        else:
+            self.fp8_hardware_native = False
+            self.fp8_block_size = 0
 
         self.amp_enabled = bool(amp) and self.device_type != "cpu"
         self.amp_dtype = getattr(tp, amp_dtype) if self.amp_enabled else None

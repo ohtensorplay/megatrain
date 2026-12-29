@@ -718,6 +718,8 @@ class GenericTrainingMoE(nn.Module):
         self.rank = 0
         self.local_experts = config.num_experts
         self.expert_start = 0
+        self.record_routing: bool = False
+        self.last_routed_experts: tp.Tensor | None = None
         gelu_approx = (
             "tanh"
             if config.hidden_act in {"gelu_pytorch_tanh", "gelu_new", "gelu_fast"}
@@ -1806,7 +1808,13 @@ class GenericTrainingMoE(nn.Module):
             y_sorted = y_sorted * scale_d.index_select(0, local_sorted_e)
         return y_sorted
 
-    def forward(self, hidden: tp.Tensor) -> tp.Tensor:
+    def forward(
+        self,
+        hidden: tp.Tensor,
+        *,
+        routed_experts: tp.Tensor | None = None,
+        record_routing: bool = False,
+    ) -> tp.Tensor:
         batch, seq_len, width = hidden.shape
         flat = hidden.reshape(-1, width)
         tokens = int(flat.shape[0])
@@ -1822,14 +1830,38 @@ class GenericTrainingMoE(nn.Module):
         score_bias = getattr(self.gate, "e_score_correction_bias", None)
         if self.scoring_func == "sigmoid":
             scores = tp.sigmoid(router_logits.float())
-            choice = scores + score_bias.float() if score_bias is not None else scores
-            _, topk_ids = tp.topk(choice, self.top_k, dim=-1)
-            topk_weights = scores.gather(-1, topk_ids)
+            if routed_experts is not None:
+                from megatrain.moe import _resolve_replay_indices
+
+                _, topk_ids = _resolve_replay_indices(
+                    scores,
+                    routed_experts,
+                    top_k=self.top_k,
+                    num_experts=self.num_experts,
+                )
+                topk_weights = scores.gather(-1, topk_ids)
+            else:
+                choice = scores + score_bias.float() if score_bias is not None else scores
+                _, topk_ids = tp.topk(choice, self.top_k, dim=-1)
+                topk_weights = scores.gather(-1, topk_ids)
         else:
             probs = tp.softmax(router_logits.float(), dim=-1)
-            topk_weights, topk_ids = tp.topk(probs, self.top_k, dim=-1)
+            if routed_experts is not None:
+                from megatrain.moe import _resolve_replay_indices
+
+                topk_weights, topk_ids = _resolve_replay_indices(
+                    probs,
+                    routed_experts,
+                    top_k=self.top_k,
+                    num_experts=self.num_experts,
+                    normalize=False,
+                )
+            else:
+                topk_weights, topk_ids = tp.topk(probs, self.top_k, dim=-1)
         if self.norm_topk_prob:
             topk_weights = topk_weights / (topk_weights.sum(dim=-1, keepdim=True) + 1e-20)
+        if record_routing or self.record_routing:
+            self.last_routed_experts = topk_ids.detach().reshape(batch, seq_len, self.top_k)
         topk_weights = topk_weights.to(hidden.dtype)
 
         # Single-sort token permutation on GPU: eliminates 160x per-layer nonzero() syncs.
@@ -2408,7 +2440,18 @@ class GenericTrainingDecoderLayer(nn.Module):
         *,
         past_key_value: tuple[tp.Tensor, tp.Tensor] | None = None,
         use_cache: bool = False,
+        routed_experts: tp.Tensor | None = None,
+        record_routing: bool = False,
     ) -> tp.Tensor | tuple[tp.Tensor, tuple[tp.Tensor, tp.Tensor] | None]:
+        def _run_mlp(mlp_in: tp.Tensor) -> tp.Tensor:
+            if isinstance(self.mlp, GenericTrainingMoE):
+                return self.mlp(
+                    mlp_in,
+                    routed_experts=routed_experts,
+                    record_routing=record_routing,
+                )
+            return self.mlp(mlp_in)
+
         residual = hidden
         normed = self.input_layernorm(hidden)
         present_kv: tuple[tp.Tensor, tp.Tensor] | None = None
@@ -2439,7 +2482,7 @@ class GenericTrainingDecoderLayer(nn.Module):
             else:
                 attn_out = self.self_attn(normed, rotary, position_ids, attention_mask)
         if self.parallel_attn_mlp:
-            mlp_out = self.mlp(normed)
+            mlp_out = _run_mlp(normed)
             out = residual + (attn_out + mlp_out) * self.residual_multiplier
             return (out, present_kv) if use_cache else out
         assert self.post_attention_layernorm is not None
@@ -2450,14 +2493,14 @@ class GenericTrainingDecoderLayer(nn.Module):
             assert self.pre_feedforward_layernorm is not None
             assert self.post_feedforward_layernorm is not None
             hidden = self.pre_feedforward_layernorm(hidden)
-            hidden = self.mlp(hidden)
+            hidden = _run_mlp(hidden)
             hidden = self.post_feedforward_layernorm(hidden)
             out = residual + hidden * self.residual_multiplier
             return (out, present_kv) if use_cache else out
         hidden = residual + attn_out * self.residual_multiplier
         residual = hidden
         hidden = self.post_attention_layernorm(hidden)
-        hidden = self.mlp(hidden)
+        hidden = _run_mlp(hidden)
         out = residual + hidden * self.residual_multiplier
         return (out, present_kv) if use_cache else out
 
@@ -3123,6 +3166,57 @@ class GenericCausalLMForTraining(nn.Module):
             hidden = self.norm(hidden)
             return hidden if return_hidden else self._project_logits(hidden)
 
+    def get_recorded_routed_experts(self) -> list[tp.Tensor]:
+        """Return per-MoE-layer recorded ``[B, T, top_k]`` routing indices."""
+        recorded: list[tp.Tensor] = []
+        for layer in self.layers:
+            if (
+                isinstance(layer.mlp, GenericTrainingMoE)
+                and layer.mlp.last_routed_experts is not None
+            ):
+                recorded.append(layer.mlp.last_routed_experts)
+        return recorded
+
+    def clear_recorded_routed_experts(self) -> None:
+        """Clear cached per-layer R3 routing traces."""
+        for layer in self.layers:
+            if isinstance(layer.mlp, GenericTrainingMoE):
+                layer.mlp.last_routed_experts = None
+
+    def _resolve_layer_routed_experts(
+        self,
+        routed_experts: Any,
+        moe_layer_idx: int,
+        num_moe_layers: int,
+        top_k: int,
+    ) -> tp.Tensor | None:
+        if routed_experts is None:
+            return None
+        if isinstance(routed_experts, (list, tuple)):
+            if not routed_experts:
+                return None
+            if isinstance(routed_experts[0], tp.Tensor):
+                return (
+                    routed_experts[moe_layer_idx]
+                    if moe_layer_idx < len(routed_experts)
+                    else routed_experts[-1]
+                )
+            routed_experts = tp.tensor(routed_experts, dtype=tp.int64)
+        if not isinstance(routed_experts, tp.Tensor):
+            return None
+        if routed_experts.dim() == 4:
+            # [B, T, num_moe_layers, top_k]
+            idx = min(moe_layer_idx, int(routed_experts.shape[2]) - 1)
+            return routed_experts[:, :, idx, :]
+        if routed_experts.dim() == 3:
+            last_dim = int(routed_experts.shape[-1])
+            if last_dim == top_k:
+                return routed_experts
+            if num_moe_layers > 0 and last_dim == num_moe_layers * top_k:
+                start = moe_layer_idx * top_k
+                return routed_experts[:, :, start : start + top_k]
+        return routed_experts
+
     def forward(
         self,
         batch: Any = None,
@@ -3134,6 +3228,8 @@ class GenericCausalLMForTraining(nn.Module):
         return_hidden: bool | None = None,
         past_key_values: Sequence[tuple[tp.Tensor, tp.Tensor] | None] | None = None,
         use_cache: bool = False,
+        routed_experts: Any = None,
+        record_routing: bool = False,
     ) -> Any:
         placement = self.stage_placement
         out_dev = placement.output_device if placement is not None else self.device
@@ -3147,6 +3243,9 @@ class GenericCausalLMForTraining(nn.Module):
                 past_key_values=past_key_values,
                 use_cache=use_cache,
             )
+        )
+        num_moe_layers = sum(
+            1 for layer in self.layers if isinstance(layer.mlp, GenericTrainingMoE)
         )
 
         num_loops = max(1, self.config.num_loops)
@@ -3168,7 +3267,18 @@ class GenericCausalLMForTraining(nn.Module):
                 hidden = hidden.detach().requires_grad_(True)
         next_cache: list[tuple[tp.Tensor, tp.Tensor] | None] = []
         for loop_idx in range(num_loops):
+            moe_seen = 0
             for layer_idx, layer in enumerate(self.layers):
+                layer_routed: tp.Tensor | None = None
+                if isinstance(layer.mlp, GenericTrainingMoE):
+                    if routed_experts is not None:
+                        layer_routed = self._resolve_layer_routed_experts(
+                            routed_experts,
+                            moe_seen,
+                            num_moe_layers,
+                            layer.mlp.top_k,
+                        )
+                    moe_seen += 1
                 if placement is not None:
                     layer_dev = placement.device_for_layer(layer_idx)
                     if hidden.device != layer_dev:
@@ -3197,6 +3307,8 @@ class GenericCausalLMForTraining(nn.Module):
                                 cur_mask,
                                 past_key_value=pkv,
                                 use_cache=True,
+                                routed_experts=layer_routed,
+                                record_routing=record_routing,
                             )
                             if loop_idx == num_loops - 1:
                                 next_cache.append(present)
@@ -3210,7 +3322,14 @@ class GenericCausalLMForTraining(nn.Module):
                                 use_reentrant=ckpt_reentrant,
                             )
                         else:
-                            hidden = layer(hidden, cur_rot, cur_pos, cur_mask)
+                            hidden = layer(
+                                hidden,
+                                cur_rot,
+                                cur_pos,
+                                cur_mask,
+                                routed_experts=layer_routed,
+                                record_routing=record_routing,
+                            )
                 elif use_cache:
                     pkv = past_key_values[layer_idx] if past_key_values else None
                     hidden, present = layer(
@@ -3220,6 +3339,8 @@ class GenericCausalLMForTraining(nn.Module):
                         cur_mask,
                         past_key_value=pkv,
                         use_cache=True,
+                        routed_experts=layer_routed,
+                        record_routing=record_routing,
                     )
                     if loop_idx == num_loops - 1:
                         next_cache.append(present)
@@ -3233,7 +3354,14 @@ class GenericCausalLMForTraining(nn.Module):
                         use_reentrant=ckpt_reentrant,
                     )
                 else:
-                    hidden = layer(hidden, cur_rot, cur_pos, cur_mask)
+                    hidden = layer(
+                        hidden,
+                        cur_rot,
+                        cur_pos,
+                        cur_mask,
+                        routed_experts=layer_routed,
+                        record_routing=record_routing,
+                    )
             if loop_idx + 1 < num_loops and not self.config.skip_loop_final_norm:
                 if placement is not None and hidden.device != out_dev:
                     hidden = StagePlacement.transfer(hidden, out_dev)

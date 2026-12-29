@@ -1550,7 +1550,15 @@ class Qwen4DecoderLayer(Module):
             dtype=dtype,
         )
 
-    def forward(self, streams, positions, input_ids=None):
+    def forward(
+        self,
+        streams,
+        positions,
+        input_ids=None,
+        *,
+        routed_experts: tp.Tensor | None = None,
+        record_routing: bool = False,
+    ):
         if self.ple is not None:
             if input_ids is None:
                 raise ValueError("Qwen4DecoderLayer with PLE enabled requires input_ids")
@@ -1561,7 +1569,15 @@ class Qwen4DecoderLayer(Module):
         )
         streams = self.attention_mixer.write(streams, inject, attended)
         block_input, inject = self.mlp_mixer.read(streams)
-        return self.mlp_mixer.write(streams, inject, self.moe(block_input))
+        return self.mlp_mixer.write(
+            streams,
+            inject,
+            self.moe(
+                block_input,
+                routed_experts=routed_experts,
+                record_routing=record_routing,
+            ),
+        )
 
 
 def _default_qwen4_mtp_intermediate_size(config: Qwen4TextConfig) -> int:
@@ -1819,7 +1835,59 @@ class Qwen4ForCausalLM(Module):
             mtp_model_path=mtp_model_path,
         )
 
-    def forward_trunk(self, input_ids: tp.Tensor) -> tp.Tensor:
+    def get_recorded_routed_experts(self) -> list[tp.Tensor]:
+        """Return per-layer recorded ``[B, T, top_k]`` routing indices."""
+        return [
+            layer.moe.last_routed_experts
+            for layer in self.layers
+            if layer.moe.last_routed_experts is not None
+        ]
+
+    def clear_recorded_routed_experts(self) -> None:
+        """Clear cached per-layer R3 routing traces."""
+        for layer in self.layers:
+            layer.moe.last_routed_experts = None
+
+    def _resolve_layer_routed_experts(
+        self,
+        routed_experts: Any,
+        layer_idx: int,
+    ) -> tp.Tensor | None:
+        if routed_experts is None:
+            return None
+        if isinstance(routed_experts, (list, tuple)):
+            if not routed_experts:
+                return None
+            if isinstance(routed_experts[0], tp.Tensor):
+                return (
+                    routed_experts[layer_idx]
+                    if layer_idx < len(routed_experts)
+                    else routed_experts[-1]
+                )
+            routed_experts = tp.tensor(routed_experts, dtype=tp.int64)
+        if not isinstance(routed_experts, tp.Tensor):
+            return None
+        top_k = int(self.config.num_experts_per_tok)
+        num_layers = len(self.layers)
+        if routed_experts.dim() == 4:
+            idx = min(layer_idx, int(routed_experts.shape[2]) - 1)
+            return routed_experts[:, :, idx, :]
+        if routed_experts.dim() == 3:
+            last_dim = int(routed_experts.shape[-1])
+            if last_dim == top_k:
+                return routed_experts
+            if num_layers > 0 and last_dim == num_layers * top_k:
+                start = layer_idx * top_k
+                return routed_experts[:, :, start : start + top_k]
+        return routed_experts
+
+    def forward_trunk(
+        self,
+        input_ids: tp.Tensor,
+        *,
+        routed_experts: Any = None,
+        record_routing: bool = False,
+    ) -> tp.Tensor:
         """Run embedding, decoder stack (including PLE), and stream contraction -> ``[B, T, H]``."""
         batch, tokens = input_ids.shape
         hidden = self.embed(input_ids)
@@ -1828,8 +1896,15 @@ class Qwen4ForCausalLM(Module):
         )
         streams = streams.reshape(batch, tokens, -1)
         positions = tp.arange(0, tokens, device=input_ids.device)
-        for layer in self.layers:
-            streams = layer(streams, positions, input_ids)
+        for layer_idx, layer in enumerate(self.layers):
+            layer_routed = self._resolve_layer_routed_experts(routed_experts, layer_idx)
+            streams = layer(
+                streams,
+                positions,
+                input_ids,
+                routed_experts=layer_routed,
+                record_routing=record_routing,
+            )
         contracted, _ = self.mixer.read(streams)
         return contracted
 
@@ -1840,6 +1915,8 @@ class Qwen4ForCausalLM(Module):
         attention_mask: tp.Tensor | None = None,
         return_mtp: bool | None = None,
         return_hidden: bool | None = None,
+        routed_experts: Any = None,
+        record_routing: bool = False,
     ) -> tp.Tensor | MTPOutput:
         if (
             not isinstance(input_ids, tp.Tensor)
@@ -1853,7 +1930,11 @@ class Qwen4ForCausalLM(Module):
 
         use_mtp = self.return_mtp if return_mtp is None else bool(return_mtp)
         use_hidden = self.return_hidden if return_hidden is None else bool(return_hidden)
-        contracted = self.forward_trunk(input_ids)
+        contracted = self.forward_trunk(
+            input_ids,
+            routed_experts=routed_experts,
+            record_routing=record_routing,
+        )
 
         if not use_mtp:
             return contracted if use_hidden else self.head(contracted)
@@ -1885,3 +1966,6 @@ class Qwen4ForCausalLM(Module):
             mtp_logits=mtp_logits,
             is_hidden=use_hidden,
         )
+
+
+Qwen4ForTraining = Qwen4ForCausalLM

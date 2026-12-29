@@ -52,7 +52,7 @@ class ParallelPlan:
     pp_split_spec: Mapping[str, Any] | None = None
     """Module boundary split spec forwarded to :class:`megatrain.PipelineRunner`."""
     pp_schedule: str = "1f1b"
-    """Pipeline schedule name (``1f1b`` | ``gpipe``)."""
+    """Pipeline schedule name (``1f1b`` | ``interleaved_1f1b`` | ``dualpipe`` | ``gpipe``)."""
     pp_devices: tuple[str, ...] = ()
     """Optional local multi-device tuple for single-process :class:`StagePlacement`."""
     pp_boundaries: tuple[int, ...] | None = None
