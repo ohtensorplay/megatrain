@@ -198,11 +198,11 @@ def test_trainer_config_compile_mode_and_adapter_fast_paths() -> None:
 
 
 def test_deferred_step_metrics_dict_contract() -> None:
-    from megatrain.trainer import _StepMetrics
+    from megatrain.executor import StepMetrics
 
     t_loss = tp.tensor(1.5, dtype=tp.float32)
     t_aux = tp.tensor(0.25, dtype=tp.float32)
-    m = _StepMetrics({"train/step": 1.0}, [("train/loss", t_loss), ("train/aux", t_aux)])
+    m = StepMetrics({"train/step": 1.0}, [("train/loss", t_loss), ("train/aux", t_aux)])
     assert isinstance(m, dict)
     assert "train/step" in m and "train/loss" in m and "train/aux" in m
     assert len(m) == 3
