@@ -245,10 +245,14 @@ class StepExecutor:
             self.scaler.unscale_(self.optimizer)
         grad_norm = None
         if self.max_grad_norm is not None:
-            grad_norm = tp.nn.utils.clip_grad_norm_(
-                [param for group in self.optimizer.param_groups for param in group["params"]],
-                self.max_grad_norm,
-            )
+            params = self._opt_params
+            expected = sum(len(group["params"]) for group in self.optimizer.param_groups)
+            if len(params) != expected:
+                params = [
+                    param for group in self.optimizer.param_groups for param in group["params"]
+                ]
+                self._opt_params = params
+            grad_norm = tp.nn.utils.clip_grad_norm_(params, self.max_grad_norm)
         if not dry_run:
             if self.scaler_enabled:
                 self.scaler.step(self.optimizer)

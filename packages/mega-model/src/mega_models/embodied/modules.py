@@ -856,16 +856,26 @@ class EmpiricalNormalization(nn.Module):
         self.register_buffer("_mean", tp.zeros((1, self.dim), dtype=tp.float32, device=self.device))
         self.register_buffer("_var", tp.ones((1, self.dim), dtype=tp.float32, device=self.device))
         self.register_buffer("_std", tp.ones((1, self.dim), dtype=tp.float32, device=self.device))
+        self._inv_std_cache: tp.Tensor | None = None
         self._count: int = 0
 
     def forward(self, x: tp.Tensor) -> tp.Tensor:
-        return (x.float() - self._mean) / (self._std + self.eps)
+        xf = x if x.dtype == tp.float32 else x.float()
+        inv = self._inv_std_cache
+        if inv is None or inv.device != self._std.device:
+            inv = 1.0 / (self._std + self.eps)
+            self._inv_std_cache = inv
+        return (xf - self._mean) * inv
 
     @tp.no_grad()
     def update(self, x: tp.Tensor) -> None:
         if self.until is not None and self._count >= self.until:
             return
-        flat = x.detach().float().reshape(-1, self.dim)
+        flat = x.detach()
+        if flat.dtype != tp.float32:
+            flat = flat.float()
+        if flat.ndim != 2 or int(flat.shape[1]) != self.dim:
+            flat = flat.reshape(-1, self.dim)
         batch_n = int(flat.shape[0])
         if batch_n <= 0:
             return
@@ -880,11 +890,12 @@ class EmpiricalNormalization(nn.Module):
             delta = batch_mean - self._mean
             w_old = self._count / new_count
             w_new = batch_n / new_count
-            self._mean.copy_(self._mean + delta * w_new)
-            m2 = w_old * self._var + w_new * batch_var + w_old * w_new * delta.square()
+            self._mean.add_(delta, alpha=w_new)
+            m2 = w_old * self._var + w_new * batch_var + (w_old * w_new) * delta.square()
             self._var.copy_(m2)
             self._count = new_count
         self._std.copy_(self._var.clamp_min(1e-6).sqrt())
+        self._inv_std_cache = 1.0 / (self._std + self.eps)
 
     def export_state_stats(self, embodiment_id: str, action_dim: int) -> EmbodimentNormStats:
         """Freeze learned running observation stats into a manifest-lockable SSOT contract."""
@@ -949,19 +960,39 @@ class AsymmetricActorCritic(nn.Module):
             dtype=dtype,
         )
         init_log_std = math.log(max(config.init_noise_std, config.min_noise_std))
+        self._min_log_std = math.log(config.min_noise_std)
+        self._half_log_2pi = 0.5 * math.log(2.0 * math.pi)
         self.log_std = nn.Parameter(tp.full((config.action_dim,), init_log_std, dtype=tp.float32, device=self.device))
 
     @property
     def action_std(self) -> tp.Tensor:
         return self.log_std.exp().clamp_min(self.config.min_noise_std)
 
+    def _clamped_log_std_and_std(self) -> tuple[tp.Tensor, tp.Tensor]:
+        log_std = self.log_std.clamp_min(self._min_log_std)
+        return log_std, log_std.exp()
+
     def _norm_actor(self, obs: tp.Tensor) -> tp.Tensor:
-        x = obs.to(device=self.device, dtype=self.dtype)
-        return self.actor_obs_norm(x).to(self.dtype) if self.actor_obs_norm is not None else x
+        x = (
+            obs
+            if (obs.device == self.device and obs.dtype == self.dtype)
+            else obs.to(device=self.device, dtype=self.dtype)
+        )
+        if self.actor_obs_norm is None:
+            return x
+        out = self.actor_obs_norm(x)
+        return out if out.dtype == self.dtype else out.to(self.dtype)
 
     def _norm_critic(self, obs: tp.Tensor) -> tp.Tensor:
-        x = obs.to(device=self.device, dtype=self.dtype)
-        return self.critic_obs_norm(x).to(self.dtype) if self.critic_obs_norm is not None else x
+        x = (
+            obs
+            if (obs.device == self.device and obs.dtype == self.dtype)
+            else obs.to(device=self.device, dtype=self.dtype)
+        )
+        if self.critic_obs_norm is None:
+            return x
+        out = self.critic_obs_norm(x)
+        return out if out.dtype == self.dtype else out.to(self.dtype)
 
     def update_normalization(self, actor_obs: tp.Tensor, critic_obs: tp.Tensor | None = None) -> None:
         if self.actor_obs_norm is not None:
@@ -970,10 +1001,12 @@ class AsymmetricActorCritic(nn.Module):
             self.critic_obs_norm.update(actor_obs if critic_obs is None else critic_obs)
 
     def actor_mean(self, actor_obs: tp.Tensor) -> tp.Tensor:
-        return self.actor(self._norm_actor(actor_obs)).float()
+        out = self.actor(self._norm_actor(actor_obs))
+        return out if out.dtype == tp.float32 else out.float()
 
     def evaluate_value(self, critic_obs: tp.Tensor) -> tp.Tensor:
-        return self.critic(self._norm_critic(critic_obs)).float().squeeze(-1)
+        out = self.critic(self._norm_critic(critic_obs))
+        return (out if out.dtype == tp.float32 else out.float()).squeeze(-1)
 
     @tp.inference_mode()
     def act_inference(self, actor_obs: tp.Tensor) -> tp.Tensor:
@@ -995,10 +1028,13 @@ class AsymmetricActorCritic(nn.Module):
     def act(self, actor_obs: tp.Tensor) -> tuple[tp.Tensor, tp.Tensor, tp.Tensor, tp.Tensor]:
         """Sample stochastic actions -> ``(actions, log_probs, mean, std)``."""
         mean = self.actor_mean(actor_obs)
-        std = self.action_std.unsqueeze(0).expand_as(mean)
+        log_std, std_1d = self._clamped_log_std_and_std()
+        std = std_1d.unsqueeze(0).expand_as(mean)
         eps = tp.randn(mean.shape, dtype=tp.float32, device=mean.device)
-        actions = mean + eps * std
-        log_prob = self._gaussian_log_prob(actions, mean, std)
+        actions = mean + eps * std_1d
+        # Since actions - mean = eps * std_1d, (actions - mean)^2 / std^2 == eps^2.
+        log_const = (log_std + self._half_log_2pi).sum()
+        log_prob = -0.5 * eps.square().sum(dim=-1) - log_const
         return actions, log_prob, mean, std
 
     def evaluate_actions(
@@ -1009,10 +1045,18 @@ class AsymmetricActorCritic(nn.Module):
     ) -> tuple[tp.Tensor, tp.Tensor, tp.Tensor, tp.Tensor, tp.Tensor]:
         """Compute ``(log_probs, entropy, values, mean, std)`` for PPO updates."""
         mean = self.actor_mean(actor_obs)
-        std = self.action_std.unsqueeze(0).expand_as(mean)
-        act_f = actions.to(device=self.device, dtype=tp.float32)
-        log_prob = self._gaussian_log_prob(act_f, mean, std)
-        entropy = self._gaussian_entropy(std)
+        log_std, std_1d = self._clamped_log_std_and_std()
+        std = std_1d.unsqueeze(0).expand_as(mean)
+        act_f = (
+            actions
+            if (actions.device == self.device and actions.dtype == tp.float32)
+            else actions.to(device=self.device, dtype=tp.float32)
+        )
+        inv_var = (-2.0 * log_std).exp()
+        log_const = (log_std + self._half_log_2pi).sum()
+        log_prob = -0.5 * ((act_f - mean).square() * inv_var).sum(dim=-1) - log_const
+        ent_scalar = (0.5 + self._half_log_2pi + log_std).sum()
+        entropy = ent_scalar.expand(mean.shape[0])
         values = self.evaluate_value(critic_obs)
         return log_prob, entropy, values, mean, std
 
