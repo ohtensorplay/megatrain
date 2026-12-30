@@ -720,6 +720,7 @@ class GenericTrainingMoE(nn.Module):
         self.rank = 0
         self.local_experts = config.num_experts
         self.expert_start = 0
+        self.num_expert_groups = int(getattr(config, "num_expert_groups", 0) or 0)
         self.record_routing: bool = False
         self.last_routed_experts: tp.Tensor | None = None
         gelu_approx = (
@@ -1830,6 +1831,22 @@ class GenericTrainingMoE(nn.Module):
         else:
             router_logits = self.gate(flat)
         score_bias = getattr(self.gate, "e_score_correction_bias", None)
+
+        def _select_topk(scores_t: tp.Tensor, choice_t: tp.Tensor) -> tuple[tp.Tensor, tp.Tensor]:
+            g_cnt = self.num_expert_groups
+            if g_cnt > 1 and self.num_experts % g_cnt == 0 and self.top_k % g_cnt == 0:
+                per_g = self.num_experts // g_cnt
+                k_per_g = self.top_k // g_cnt
+                grouped = choice_t.reshape(-1, g_cnt, per_g)
+                _, local_ids = tp.topk(grouped, k_per_g, dim=-1)
+                offsets = (
+                    tp.arange(g_cnt, device=choice_t.device, dtype=local_ids.dtype) * per_g
+                ).reshape(1, g_cnt, 1)
+                ids = (local_ids + offsets).reshape(-1, self.top_k)
+                return scores_t.gather(-1, ids), ids
+            _, ids = tp.topk(choice_t, self.top_k, dim=-1)
+            return scores_t.gather(-1, ids), ids
+
         if self.scoring_func == "sigmoid":
             scores = tp.sigmoid(router_logits.float())
             if routed_experts is not None:
@@ -1844,8 +1861,7 @@ class GenericTrainingMoE(nn.Module):
                 topk_weights = scores.gather(-1, topk_ids)
             else:
                 choice = scores + score_bias.float() if score_bias is not None else scores
-                _, topk_ids = tp.topk(choice, self.top_k, dim=-1)
-                topk_weights = scores.gather(-1, topk_ids)
+                topk_weights, topk_ids = _select_topk(scores, choice)
         else:
             probs = tp.softmax(router_logits.float(), dim=-1)
             if routed_experts is not None:
@@ -1859,7 +1875,7 @@ class GenericTrainingMoE(nn.Module):
                     normalize=False,
                 )
             else:
-                topk_weights, topk_ids = tp.topk(probs, self.top_k, dim=-1)
+                topk_weights, topk_ids = _select_topk(probs, probs)
         if self.norm_topk_prob:
             topk_weights = topk_weights / (topk_weights.sum(dim=-1, keepdim=True) + 1e-20)
         if record_routing or self.record_routing:
@@ -3545,6 +3561,10 @@ def _hf_name_to_param(name: str, *, mlp_gated: bool) -> str:
             return f"layers.{idx}.input_layernorm." + ".".join(rest)
         if sub in {"ffn_norm", "ln_2", "final_layer_norm", "norm_2"}:
             return f"layers.{idx}.post_attention_layernorm." + ".".join(rest)
+        if sub == "pre_mlp_layernorm":
+            return f"layers.{idx}.pre_feedforward_layernorm." + ".".join(rest)
+        if sub == "post_mlp_layernorm":
+            return f"layers.{idx}.post_feedforward_layernorm." + ".".join(rest)
         if sub in {"self_attn", "attn", "attention"} and rest:
             proj = rest[0]
             tail = ".".join(rest[1:])

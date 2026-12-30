@@ -19,6 +19,8 @@ import tensorplay.nn as nn
 import tensorplay.nn.functional as F
 from tensorplay import Tensor
 
+from ._gdn_compat import chunk_gated_delta_rule, recurrent_gated_delta_rule
+
 __all__ = [
     "GatedDeltaNet",
     "GatedRMSNorm",
@@ -214,7 +216,7 @@ class GatedDeltaNet(nn.Module):
 
         initial_state = past_key_values.recurrent_states.get(self.layer_idx) if has_state else None
         if has_state and seq_len == 1:
-            core_attn_out, new_state = F.recurrent_gated_delta_rule(
+            core_attn_out, new_state = recurrent_gated_delta_rule(
                 query,
                 key,
                 value,
@@ -225,7 +227,7 @@ class GatedDeltaNet(nn.Module):
                 use_qk_l2norm_in_kernel=True,
             )
         else:
-            core_attn_out, new_state = F.chunk_gated_delta_rule(
+            core_attn_out, new_state = chunk_gated_delta_rule(
                 query,
                 key,
                 value,

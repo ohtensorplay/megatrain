@@ -408,9 +408,10 @@ class CausalLMGeometry:
     qk_nope_head_dim: int = 0
     qk_rope_head_dim: int = 0
     v_head_dim: int = 0
-    # Sparse MoE & Shared Experts
+    # Sparse MoE & Shared Experts (including MoGE grouped balanced routing)
     num_experts: int = 0
     experts_per_token: int = 0
+    num_expert_groups: int = 0
     moe_intermediate_size: int = 0
     norm_topk_prob: bool = False
     moe_scoring_func: str = "softmax"  # "softmax" | "sigmoid"
@@ -665,9 +666,14 @@ class CausalLMGeometry:
             )
         )
 
-        # 4-norm sandwich (Gemma-2/3/4)
-        post_norm = self.post_norm_sandwich or (
-            f"{hp0}.pre_feedforward_layernorm.weight" in shapes and f"{hp0}.post_feedforward_layernorm.weight" in shapes
+        # 4-norm sandwich (Gemma-2/3/4 pre/post_feedforward_layernorm & openPangu pre/post_mlp_layernorm)
+        post_norm = (
+            self.post_norm_sandwich
+            or (
+                f"{hp0}.pre_feedforward_layernorm.weight" in shapes
+                and f"{hp0}.post_feedforward_layernorm.weight" in shapes
+            )
+            or (f"{hp0}.pre_mlp_layernorm.weight" in shapes and f"{hp0}.post_mlp_layernorm.weight" in shapes)
         )
 
         # Non-gated MLP & MLP bias detection (StarCoder2, Phi-2, Falcon, OPT, GPT-NeoX)
@@ -940,6 +946,7 @@ class CausalLMGeometry:
             v_head_dim=int(meta.get("v_head_dim", 0)),
             num_experts=num_experts,
             experts_per_token=int(meta.get("experts_per_token", 0)),
+            num_expert_groups=int(meta.get("num_expert_groups", 0)),
             moe_intermediate_size=moe_inter,
             norm_topk_prob=bool(meta.get("norm_topk_prob", False)),
             moe_scoring_func=str(meta.get("moe_scoring_func", "softmax")),
@@ -1016,12 +1023,12 @@ class CausalLMGeometry:
         )
         num_kv_heads = positive_int(payload, "num_key_value_heads", default=num_heads)
 
-        # DeepSeek-V2/V3/R1/Kimi-K2 MLA fields
-        q_lora_rank = int(payload.get("q_lora_rank") or 0)
-        kv_lora_rank = int(payload.get("kv_lora_rank") or 0)
-        qk_nope = int(payload.get("qk_nope_head_dim") or 0)
-        qk_rope = int(payload.get("qk_rope_head_dim") or 0)
-        v_hd = int(payload.get("v_head_dim") or 0)
+        # Multi-Head Latent Attention (MLA): DeepSeek-V2/V3/R1/Kimi-K2 & openPangu-Ultra/2.0 aliases
+        q_lora_rank = int(payload.get("q_lora_rank") or payload.get("attention_q_lora_rank") or 0)
+        kv_lora_rank = int(payload.get("kv_lora_rank") or payload.get("attention_kv_lora_dim") or 0)
+        qk_nope = int(payload.get("qk_nope_head_dim") or payload.get("attention_qk_dim") or 0)
+        qk_rope = int(payload.get("qk_rope_head_dim") or payload.get("attention_qk_rope_dim") or 0)
+        v_hd = int(payload.get("v_head_dim") or payload.get("attention_v_head_dim") or 0)
         is_mla = kv_lora_rank > 0 and qk_nope > 0 and qk_rope > 0
 
         if is_mla:
@@ -1075,7 +1082,11 @@ class CausalLMGeometry:
         rope = parse_rope_facts(payload, model_type, head_dim)
 
         num_experts = int(
-            payload.get("num_experts") or payload.get("num_local_experts") or payload.get("n_routed_experts") or 0
+            payload.get("num_experts")
+            or payload.get("num_local_experts")
+            or payload.get("n_routed_experts")
+            or payload.get("num_routed_experts")
+            or 0
         )
         if num_experts > 0:
             experts_per_token = positive_int(
@@ -1083,6 +1094,7 @@ class CausalLMGeometry:
                 "num_experts_per_tok",
                 default=int(payload.get("num_selected_experts") or 0) or None,
             )
+            num_expert_groups = int(payload.get("num_expert_groups") or payload.get("num_groups") or 0)
             moe_inter = positive_int(
                 payload,
                 "moe_intermediate_size",
@@ -1099,6 +1111,7 @@ class CausalLMGeometry:
             expert_naming = "block_sparse_moe" if (model_type == "mixtral" or "num_local_experts" in payload) else "mlp"
         else:
             experts_per_token = 0
+            num_expert_groups = 0
             moe_inter = 0
             dense_inter = positive_int(
                 payload,
@@ -1112,7 +1125,10 @@ class CausalLMGeometry:
         first_k_dense = int(
             payload.get(
                 "first_k_dense_replace",
-                1 if model_type == "minicpm5_moe" and not mlp_only else 0,
+                payload.get(
+                    "num_dense_layers",
+                    1 if model_type == "minicpm5_moe" and not mlp_only else 0,
+                ),
             )
             or 0
         )
@@ -1121,7 +1137,7 @@ class CausalLMGeometry:
         moe_score_bias = bool(payload.get("moe_use_score_bias", model_type == "minicpm5_moe"))
         shared_inter = int(payload.get("shared_expert_intermediate_size") or 0)
         if shared_inter <= 0:
-            n_shared = int(payload.get("n_shared_experts") or 0)
+            n_shared = int(payload.get("n_shared_experts") or payload.get("num_shared_experts") or 0)
             if n_shared > 0 and moe_inter > 0:
                 shared_inter = n_shared * moe_inter
         shared_gate = bool(payload.get("shared_expert_gate", False))
@@ -1171,7 +1187,10 @@ class CausalLMGeometry:
         post_norm_sandwich = bool(
             payload.get(
                 "post_norm_sandwich",
-                model_type in {"gemma2", "gemma3", "gemma3_text"},
+                payload.get(
+                    "sandwich_norm",
+                    model_type in {"gemma2", "gemma3", "gemma3_text"},
+                ),
             )
         )
         mlp_gated = bool(
@@ -1269,7 +1288,15 @@ class CausalLMGeometry:
             linear_value_head_dim=int(payload.get("linear_value_head_dim") or 0),
             linear_conv_kernel_dim=int(payload.get("linear_conv_kernel_dim") or 4),
             gdn_output_gate_type=str(payload.get("output_gate_type") or "silu"),
-            hc_count=max(1, int(payload.get("hc_count") or 1)),
+            hc_count=max(
+                1,
+                int(
+                    payload.get("hc_count")
+                    or payload.get("mhc_num_streams")
+                    or payload.get("num_residual_streams")
+                    or 1
+                ),
+            ),
             hc_lowrank=int(payload.get("hc_lowrank") or 0),
             ple_layer_ids=tuple(int(x) for x in (payload.get("ple_layer_ids") or ())),
             ple_embed_dim=int(payload.get("ple_embed_dim") or 0),
@@ -1309,6 +1336,7 @@ class CausalLMGeometry:
             v_head_dim=v_hd,
             num_experts=num_experts,
             experts_per_token=experts_per_token,
+            num_expert_groups=num_expert_groups,
             moe_intermediate_size=moe_inter,
             norm_topk_prob=bool(
                 payload.get(
