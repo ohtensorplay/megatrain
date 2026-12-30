@@ -1,16 +1,28 @@
 # Copyright 2026 TensorPlay Authors
 # SPDX-License-Identifier: Apache-2.0
-"""LoRA variants for TensorPlay training (no PyTorch / PEFT dependency).
+"""LoRA variants for TensorPlay training.
 
 Layout:
-    base     -- canonical LoRA: config, injection, freeze, adapter export/load
-    qlora    -- frozen NF4 base + bf16 LoRA (QLoRA variant)
-    dora     -- magnitude/direction decomposition (DoRA variant)
-    variants -- rsLoRA scaling helper and LoRA+ dual learning rates
+    base          -- canonical LoRA: config, injection, freeze, adapter export/load
+    init_svd      -- base-immutable orthogonal SVD subspace init (MiLoRA-Zero / PiSSA-Zero)
+    adapter_merge -- post-hoc multi-LoRA adapter merging (Linear / TIES / DARE-TIES)
+    qlora         -- frozen NF4 base + bf16 LoRA (QLoRA variant)
+    dora          -- magnitude/direction decomposition (DoRA variant)
+    variants      -- rsLoRA scaling helper and LoRA+ dual learning rates
 """
 
-from .base import LoraConfig, LoRAError, LoRALinear, LoRAState, inject_lora, load_lora
+from .adapter_merge import VALID_MERGE_METHODS, merge_lora_adapters
+from .base import (
+    LoraConfig,
+    LoRAError,
+    LoRALinear,
+    LoRAState,
+    inject_lora,
+    load_lora,
+    verify_adapter_scaling,
+)
 from .dora import DoRAConfig, DoRALinear, DoRAState, inject_dora
+from .init_svd import VALID_INIT_METHODS, compute_top_right_singular_basis, init_lora_a_svd
 from .merge import merge_adapter_into_checkpoint, merge_lora
 from .qlora import (
     NF4Linear,
@@ -41,7 +53,11 @@ __all__ = [
     "NF4Linear",
     "QLoRAConfig",
     "QLoRAError",
+    "VALID_INIT_METHODS",
+    "VALID_MERGE_METHODS",
+    "compute_top_right_singular_basis",
     "dequantize_nf4",
+    "init_lora_a_svd",
     "inject_dora",
     "inject_lora",
     "inject_qlora",
@@ -50,7 +66,9 @@ __all__ = [
     "lora_plus_optimizer",
     "merge_adapter_into_checkpoint",
     "merge_lora",
+    "merge_lora_adapters",
     "quantize_linears_w4a16",
     "quantize_nf4",
     "rslora_scaling",
+    "verify_adapter_scaling",
 ]

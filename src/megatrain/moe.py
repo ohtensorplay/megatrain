@@ -1108,6 +1108,8 @@ class MoE(Module):
         bias: bool = True,
         packed: bool = False,
         ep_dispatch: str = "replicated",
+        routing_mode: str = "topk",
+        num_expert_groups: int | None = None,
         fp8_config: Any | None = None,
         device=None,
         dtype=None,
@@ -1124,6 +1126,23 @@ class MoE(Module):
             raise ValueError("packed MoE requires gated=True, activation='silu', bias=False")
         if ep_dispatch not in ("replicated", "all_to_all", "deepep"):
             raise ValueError(f"unknown ep_dispatch: {ep_dispatch!r}")
+        if routing_mode not in ("topk", "moge"):
+            raise ValueError(f"unknown routing_mode: {routing_mode!r}")
+        resolved_groups = (
+            int(num_expert_groups)
+            if num_expert_groups is not None
+            else (world if routing_mode == "moge" else 1)
+        )
+        if routing_mode == "moge":
+            if resolved_groups < 1 or num_experts % resolved_groups != 0:
+                raise ValueError(
+                    f"MoGE requires num_expert_groups ({resolved_groups}) "
+                    f"to divide num_experts ({num_experts})"
+                )
+            if top_k % resolved_groups != 0:
+                raise ValueError(
+                    f"MoGE requires num_expert_groups ({resolved_groups}) to divide top_k ({top_k})"
+                )
         self.hidden = hidden
         self.num_experts = num_experts
         self.top_k = top_k
@@ -1136,6 +1155,8 @@ class MoE(Module):
         self.bias = bias
         self.packed = packed
         self.ep_dispatch = ep_dispatch
+        self.routing_mode = routing_mode
+        self.num_expert_groups = resolved_groups
         self.ep_dispatcher: AllToAllEPDispatcher | None = (
             DeepEPDispatcher()
             if ep_dispatch == "deepep"
@@ -1499,6 +1520,24 @@ class MoE(Module):
             out = out.index_add(0, idx, expert_out.to(out.dtype))
         return out
 
+    def _route_probs(self, probs: tp.Tensor) -> tuple[tp.Tensor, tp.Tensor]:
+        """Select ``(weights, indices)`` via standard Top-K or MoGE grouped balanced routing."""
+        if self.routing_mode == "moge" and self.num_expert_groups > 1:
+            g_count = self.num_expert_groups
+            experts_per_group = self.num_experts // g_count
+            k_per_group = self.top_k // g_count
+            grouped = probs.reshape(-1, g_count, experts_per_group)
+            g_weights, local_idx = tp.topk(grouped, k_per_group, dim=-1)
+            offsets = (
+                tp.arange(g_count, device=probs.device, dtype=local_idx.dtype) * experts_per_group
+            ).reshape(1, g_count, 1)
+            indices = (local_idx + offsets).reshape(-1, self.top_k)
+            weights = g_weights.reshape(-1, self.top_k)
+        else:
+            weights, indices = tp.topk(probs, self.top_k, dim=-1)
+        weights = weights / weights.sum(dim=-1, keepdim=True).clamp(min=1e-9)
+        return weights, indices
+
     def forward(
         self,
         x,
@@ -1527,8 +1566,7 @@ class MoE(Module):
                 num_experts=self.num_experts,
             )
         else:
-            weights, indices = tp.topk(probs, self.top_k, dim=-1)
-            weights = weights / weights.sum(dim=-1, keepdim=True).clamp(min=1e-9)
+            weights, indices = self._route_probs(probs)
 
         if record_routing or self.record_routing:
             self.last_routed_experts = indices.detach().reshape(*shape[:-1], self.top_k)

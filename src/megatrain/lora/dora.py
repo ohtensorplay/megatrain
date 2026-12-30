@@ -2,16 +2,13 @@
 # SPDX-License-Identifier: Apache-2.0
 """DoRA (Weight-Decomposed Low-Rank Adaptation) training variant.
 
-Ported from the local Megatron-Bridge reference
-(``peft/dora_layers.py::DoRALinear``): the pretrained weight plus its low-rank
-update is decomposed into a trainable per-output-row magnitude and a normalized
-direction.  The magnitude is initialized from the base weight norm and the
-direction stays frozen at step zero, so injection is lossless.
+The pretrained weight plus its low-rank update is decomposed into a trainable
+per-output-row magnitude and a normalized direction. The magnitude is
+initialized from the base weight row norm and ``lora_B`` starts at zero, so
+injection introduces zero perturbation at step zero.
 
-The adapter export keeps the standard LoRA A/B tensors (readable by megaInfer)
-and adds the magnitude vectors with PEFT-style names.  megaInfer's generic LoRA
-loader does not yet apply the magnitude, so DoRA adapters are train/export
-ready but not yet servable without a matching magnitude-aware kernel.
+Export writes standard ``adapter_config.json`` + ``adapter_model.safetensors``
+containing ``lora_A``, ``lora_B``, and ``lora_magnitude_vector`` entries.
 """
 
 from __future__ import annotations
@@ -45,6 +42,9 @@ class DoRAConfig:
         "down_proj",
     )
     use_rslora: bool = False
+    init_method: str = "kaiming"
+    milora_top_k: int = 64
+    init_seed: int = 42
 
     def __post_init__(self) -> None:
         if self.r < 1:
@@ -55,6 +55,13 @@ class DoRAConfig:
             raise LoRAError("lora_dropout must be in [0, 1)")
         if not self.target_modules:
             raise LoRAError("target_modules must not be empty")
+        if self.init_method not in ("kaiming", "milora_zero", "pissa_zero"):
+            raise LoRAError(
+                f"unsupported init_method {self.init_method!r}; "
+                "expected 'kaiming', 'milora_zero', or 'pissa_zero'"
+            )
+        if self.milora_top_k < 1:
+            raise LoRAError("milora_top_k must be positive")
         object.__setattr__(self, "target_modules", tuple(self.target_modules))
 
     @property
@@ -67,7 +74,7 @@ class DoRAConfig:
 class DoRALinear(nn.Module):
     """One DoRA-wrapped linear layer (magnitude + normalized direction)."""
 
-    def __init__(self, base: nn.Linear, config: DoRAConfig) -> None:
+    def __init__(self, base: nn.Linear, config: DoRAConfig, *, layer_index: int = 0) -> None:
         super().__init__()
         self.base = base
         self.base.weight.requires_grad = False
@@ -84,7 +91,18 @@ class DoRALinear(nn.Module):
             tp.zeros((out_features, config.r), dtype=dtype, device=base.weight.device),
             requires_grad=True,
         )
-        nn_init.kaiming_uniform_(self.lora_A.data, a=5**0.5)
+        if config.init_method == "kaiming":
+            nn_init.kaiming_uniform_(self.lora_A.data, a=5**0.5)
+        else:
+            from .init_svd import init_lora_a_svd
+
+            self.lora_A.data = init_lora_a_svd(
+                base.weight,
+                config.r,
+                method=config.init_method,
+                top_k=config.milora_top_k,
+                seed=config.init_seed + layer_index,
+            )
         nn_init.zeros_(self.lora_B.data)
         w_f32 = base.weight.detach().to(tp.float32)
         base_norm_sq = (w_f32 * w_f32).sum(dim=1)
@@ -128,7 +146,7 @@ class DoRALinear(nn.Module):
 
 
 class DoRAState:
-    """Injected DoRA layers plus a PEFT-shaped export."""
+    """Injected DoRA layers plus standard adapter export."""
 
     def __init__(self, config: DoRAConfig, layers: dict[str, DoRALinear]) -> None:
         self.config = config
@@ -174,6 +192,8 @@ class DoRAState:
             "task_type": "CAUSAL_LM",
             "target_modules": list(config.target_modules),
             "use_rslora": config.use_rslora,
+            "init_method": config.init_method,
+            "milora_top_k": config.milora_top_k,
             "use_dora": True,
         }
         (root / "adapter_config.json").write_text(
@@ -186,6 +206,7 @@ def inject_dora(model: nn.Module, config: DoRAConfig | None = None) -> DoRAState
     config = config or DoRAConfig()
     targets = set(config.target_modules)
     replaced: dict[str, DoRALinear] = {}
+    layer_idx = 0
     for name, module in list(model.named_modules()):
         if name.rsplit(".", 1)[-1] not in targets:
             continue
@@ -195,8 +216,9 @@ def inject_dora(model: nn.Module, config: DoRAConfig | None = None) -> DoRAState
         parts = name.split(".")
         for part in parts[:-1]:
             parent = getattr(parent, part)
-        setattr(parent, parts[-1], DoRALinear(module, config))
+        setattr(parent, parts[-1], DoRALinear(module, config, layer_index=layer_idx))
         replaced[name] = getattr(parent, parts[-1])
+        layer_idx += 1
     if not replaced:
         raise LoRAError(f"no DoRA target modules found for {sorted(targets)}")
     for parameter in model.parameters():

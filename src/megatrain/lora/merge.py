@@ -2,16 +2,15 @@
 # SPDX-License-Identifier: Apache-2.0
 """LoRA / DoRA / QLoRA weight merging and streaming sharded checkpoint export.
 
-Supports two clean Kern-compatible workflows with zero external PEFT deps:
+Supports two workflows:
 1. :func:`merge_lora`: in-place unwraps every :class:`LoRALinear` and
    :class:`DoRALinear` (including NF4 / FP8 / Int4 frozen quantized bases) back
-   into standard :class:`tensorplay.nn.Linear` modules so ``save_pretrained``
-   emits 100% clean HuggingFace weights.
-2. :func:`merge_adapter_into_checkpoint`: streams sharded HF safetensors files
+   into standard :class:`tensorplay.nn.Linear` modules.
+2. :func:`merge_adapter_into_checkpoint`: streams sharded ``safetensors`` files
    shard-by-shard on CPU, merges LoRA/DoRA deltas into matching language-model
    weights, preserves non-targeted shards/tensors bit-for-bit (e.g. VLM
-   ``model.visual.*`` towers in ``Qwen3.5`` / ``Qwen3.8``), copies
-   tokenizer/template/processor metadata, and emits a SHA-256 export manifest.
+   ``model.visual.*`` towers), copies tokenizer/template/processor metadata,
+   and emits a SHA-256 export manifest.
 """
 
 from __future__ import annotations
@@ -60,7 +59,7 @@ _METADATA_FILES = (
 
 
 def _canonical_module_key(name: str) -> str:
-    """Strip common HF / PEFT / VLM wrapper prefixes for prefix-agnostic matching."""
+    """Strip common wrapper prefixes for prefix-agnostic module matching."""
 
     out = name
     changed = True
@@ -223,12 +222,11 @@ def merge_adapter_into_checkpoint(
     evidence_lock_digest: str | None = None,
     verbose: bool = False,
 ) -> dict[str, Any]:
-    """Stream-merge a PEFT LoRA/DoRA adapter into a sharded HF checkpoint on CPU.
+    """Stream-merge a LoRA/DoRA adapter into a sharded ``safetensors`` checkpoint on CPU.
 
     Non-targeted weights (including multimodal ``model.visual.*`` /
     ``audio_tower.*`` / ``mtp.*`` tensors) are preserved bit-for-bit untouched.
-    Emits ``megatrain_export_manifest.json`` with SHA-256 digests for Kern /
-    HuggingFace / ``llama.cpp`` compatibility.
+    Emits ``megatrain_export_manifest.json`` with SHA-256 digests.
     """
 
     base_root = Path(base_checkpoint_dir)

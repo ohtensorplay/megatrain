@@ -47,6 +47,7 @@ _EXPORTS = {
     "JEPAGeometry": ".generic_vla",
     "LatentCEMPlanner": ".generic_vla",
     "LocomotionPolicyGeometry": ".generic_vla",
+    "MHCResidual": ".mhc",
     "MTPConfigError": ".mtp",
     "MTPDecoderLayer": ".mtp",
     "MTPOutput": ".mtp",

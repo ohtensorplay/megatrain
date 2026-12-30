@@ -392,9 +392,22 @@ class GenericTrainingAttention(nn.Module):
             q = q * scales
 
         if past_key_value is not None:
-            k = tp.cat((past_key_value[0], k), dim=2)
-            v = tp.cat((past_key_value[1], v), dim=2)
-        present_kv = (k, v) if use_cache else None
+            if len(past_key_value) == 3:
+                k_buf, v_buf, kv_pos_t = past_key_value
+                kv_upd = getattr(F, "kv_cache_update", None)
+                if callable(kv_upd):
+                    kv_upd(k_buf, v_buf, k, v, kv_pos_t)
+                else:
+                    k_buf.index_copy_(2, kv_pos_t, k)
+                    v_buf.index_copy_(2, kv_pos_t, v)
+                k, v = k_buf, v_buf
+                present_kv = past_key_value if use_cache else None
+            else:
+                k = tp.cat((past_key_value[0], k), dim=2)
+                v = tp.cat((past_key_value[1], v), dim=2)
+                present_kv = (k, v) if use_cache else None
+        else:
+            present_kv = (k, v) if use_cache else None
         kv_length = int(k.shape[2])
 
         scale = self.attention_multiplier or (self.head_dim**-0.5)
@@ -582,14 +595,16 @@ class GenericTrainingMLA(nn.Module):
             )
             v = tp.cat((v, pad_v), dim=-1)
 
-        if getattr(self, "_unpadded_fast_path", False):
+        if attention_mask is None or getattr(self, "_unpadded_fast_path", False):
             attended = F.scaled_dot_product_attention(
                 q, k, v, is_causal=True, scale=self.attention_multiplier
             )
         else:
-            causal = _causal_mask(length, hidden.dtype, hidden.device)
-            padding = (1.0 - attention_mask.to(hidden.dtype)) * -1e4
-            mask = causal.reshape(1, 1, length, length) + padding.reshape(batch, 1, 1, length)
+            causal_bool = tp.tril(
+                tp.ones((length, length), dtype=tp.bool, device=hidden.device)
+            ).reshape(1, 1, length, length)
+            pad_bool = attention_mask.to(tp.bool).reshape(batch, 1, 1, length)
+            mask = causal_bool & pad_bool
             attended = F.scaled_dot_product_attention(
                 q, k, v, attn_mask=mask, scale=self.attention_multiplier
             )
@@ -2162,6 +2177,57 @@ class GenericTrainingGatedDeltaNet(nn.Module):
                 if int(attention_mask.shape[1]) >= seq_len
                 else attention_mask
             )
+
+        # Fused single-token inference decode path (CUDA/DCU, Graph-safe, 4-18.6x faster):
+        # replaces 37 Python/HIP launches + 6 full-state HBM passes with 2 fused in-place kernels.
+        if (
+            seq_len == 1
+            and use_cache
+            and (not self.training)
+            and (not tp.is_grad_enabled())
+            and getattr(hidden.device, "type", None) == "cuda"
+            and prior_conv is not None
+            and prior_state is not None
+            and self.conv_kernel_dim > 1
+            and hasattr(F, "gdn_conv1d_silu_step")
+            and hasattr(F, "gdn_decode_step")
+        ):
+            conv_3d = prior_conv if prior_conv.is_contiguous() else prior_conv.contiguous()
+            st0 = (
+                prior_state
+                if (prior_state.dtype == tp.float32 and prior_state.is_contiguous())
+                else prior_state.to(dtype=tp.float32, device=hidden.device).contiguous()
+            )
+            conv_out = F.gdn_conv1d_silu_step(
+                conv_3d,
+                mixed_qkv,
+                self.conv1d.weight,
+                self.conv1d.bias,
+                cur_mask,
+            )
+            q_s, k_s, v_s = conv_out.squeeze(1).split(
+                (self.key_width, self.key_width, self.value_width), dim=-1
+            )
+            gated = F.gdn_decode_step(
+                q_s.reshape(batch, self.num_key_heads, self.key_head_dim),
+                k_s.reshape(batch, self.num_key_heads, self.key_head_dim),
+                v_s.reshape(batch, self.num_value_heads, self.value_head_dim),
+                a.reshape(batch, self.num_value_heads),
+                b.reshape(batch, self.num_value_heads),
+                self.A_log,
+                self.dt_bias,
+                st0,
+                self.norm.weight,
+                z.reshape(batch, self.num_value_heads, self.value_head_dim),
+                cur_mask,
+                scale=float(self.scale),
+                eps=float(self.eps),
+                output_gate_sigmoid=(self.output_gate_type == "sigmoid"),
+            )
+            out = self.out_proj(gated.reshape(batch, 1, self.value_width))
+            return out, (conv_3d.unsqueeze(1), st0)
+
+        if cur_mask is not None:
             active_bool = cur_mask.to(tp.bool)
             active_f32 = active_bool.to(tp.float32)
             mixed_qkv = mixed_qkv * active_bool.to(mixed_qkv.dtype).unsqueeze(-1)

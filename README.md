@@ -165,7 +165,7 @@ metrics = trainer.train_step(VisionBatch(images=pixel_values, targets=labels))
 - **融合输出头 CE**：`sft_loss_with_head(hidden, batch, head_weight=...)` 将词表投影折入交叉熵计算，避免物化完整 `[tokens, vocab]` 中间梯度缓冲，显著降低单步显存峰值。
 - **偏好对齐（`megatrain.alignment`）**：内置 DPO、cDPO、IPO、ORPO、SimPO、KTO 与 APO 损失及偏好批处理；`megaRL` 的 DPO 更新直接复用此实现。
 - **Qwen4 MoE / PLE / MTP**：[`models/qwen4.py`](src/megatrain/models/qwen4.py) 与 [`models/mtp.py`](src/megatrain/models/mtp.py) 支持 3:1 GatedDeltaNet + 稀疏注意力、4 流超连接、CPU 卸载分片 PLE 大表（`ple_cpu_offload=True`）及多 Token 预测头（`MultiTokenPredictionHead` + `mtp_sft_loss`）。
-- **LoRA / DoRA / QLoRA**：[`megatrain/lora/`](src/megatrain/lora/) 提供 NF4 量化基座（基于 Layer 0 `tensorplay.ops.mega.dequantize_nf4`）、LoRA/DoRA 变体与权重合并。
+- **LoRA / DoRA / QLoRA**：[`megatrain/lora/`](src/megatrain/lora/) 提供 NF4 量化基座（基于 Layer 0 `tensorplay.ops.mega.dequantize_nf4`）、`rsLoRA` / `DoRA` / `LoRA+`、基座不可变正交 SVD 初始化（`milora_zero` / `pissa_zero`）、多 LoRA 事后合并（`linear` / `ties` / `dare_ties`）与 `safetensors` 权重合并。
 
 ## 分布式检查点（DCP）与 HF `safetensors` 双向 I/O
 
@@ -211,7 +211,7 @@ load_hf_safetensors(model, "export/model.safetensors")
 | 核心 DCP 分布式检查点 + 双向 HF `safetensors` I/O + SHA-256 manifest | `src/megatrain/checkpoint.py` |
 | 一等 CNN / Swin / ViT 视觉训练（`BaseTrainer.for_vision`） | `src/megatrain/vision.py` |
 | 偏好对齐（DPO/cDPO/IPO/ORPO/SimPO/KTO/APO）与融合 CE / KL | `src/megatrain/alignment.py`, `losses.py`, `kl.py` |
-| AdamW / StatelessAdam、LoRA / DoRA / QLoRA | `src/megatrain/stateless_adam.py`, `lora/` |
+| AdamW / StatelessAdam、LoRA / DoRA / QLoRA / rsLoRA / MiLoRA-Zero / TIES-DARE 合并 | `src/megatrain/stateless_adam.py`, `lora/` |
 | token-budget 打包、长文档切窗、varlen `cu_seqlens` | `src/megatrain/batch.py` |
 | 离线配方搜索与 `evidence.lock.json` 确定性加载（委托 `tp_observability.search`） | `src/megatrain/search.py` |
 

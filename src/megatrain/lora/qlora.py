@@ -73,6 +73,9 @@ class QLoRAConfig:
     double_quant: bool = True
     compute_dtype: str = "bfloat16"
     use_rslora: bool = False
+    init_method: str = "kaiming"
+    milora_top_k: int = 64
+    init_seed: int = 42
 
     def __post_init__(self) -> None:
         if self.block_size <= 0 or self.block_size % 2 != 0:
@@ -91,6 +94,9 @@ class QLoRAConfig:
             lora_dropout=self.lora_dropout,
             target_modules=self.target_modules,
             use_rslora=self.use_rslora,
+            init_method=self.init_method,
+            milora_top_k=self.milora_top_k,
+            init_seed=self.init_seed,
         )
 
     @property

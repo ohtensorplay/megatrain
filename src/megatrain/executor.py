@@ -44,10 +44,18 @@ def materialize_scalars(pending: list[tuple[str, Any]]) -> dict[str, float]:
         else:
             metrics[key] = float(value)
     if cuda_keys:
-        packed = cuda_vals[0] if len(cuda_vals) == 1 else tp.cat(cuda_vals, dim=0)
-        host_vals = packed.to("cpu").tolist()
-        for key, host_val in zip(cuda_keys, host_vals, strict=True):
-            metrics[key] = float(host_val)
+        by_dev: dict[Any, tuple[list[str], list[tp.Tensor]]] = {}
+        for key, val in zip(cuda_keys, cuda_vals, strict=True):
+            dev = val.device
+            if dev not in by_dev:
+                by_dev[dev] = ([], [])
+            by_dev[dev][0].append(key)
+            by_dev[dev][1].append(val)
+        for keys_d, vals_d in by_dev.values():
+            packed = vals_d[0] if len(vals_d) == 1 else tp.cat(vals_d, dim=0)
+            host_vals = packed.to("cpu").tolist()
+            for key, host_val in zip(keys_d, host_vals, strict=True):
+                metrics[key] = float(host_val)
     return metrics
 
 
